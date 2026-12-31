@@ -1,0 +1,379 @@
+import type * as THREE from 'three';
+import {
+  type DimensionId,
+  type EventBus,
+  type PlayerState,
+  type Vec3,
+  type WorldAccess
+} from '../core/contracts';
+import { createEventBus } from '../core/eventBus';
+import { ItemRegistry, type BlockRegistry } from '../core/registries';
+import { ParticleSystem } from '../engine/particleSystem';
+import type { SpawnAdapter } from '../world/chunkManager';
+import { CombatSystem } from './combatSystem';
+import { DroppedItemManager, type Pickup } from './droppedItem';
+import { MobRegistry, registerDefaultMobs } from './mobRegistry';
+import type { DamageSource, MobData, MobEntity, MobUpdateContext } from './mobTypes';
+import { EnderDragonEntity } from './mobs/enderDragon';
+import { Piglin, triggerPiglinPackAggro } from './mobs/piglin';
+import { above, distance, safeLanding } from './shared';
+
+export interface MobManagerOptions {
+  registry?: MobRegistry;
+  eventBus?: EventBus;
+  items?: ItemRegistry;
+  scene?: THREE.Object3D;
+  particles?: ParticleSystem;
+  getHeldItemId?: () => string | null;
+  /** Return false when inventory is full. Without a callback, drops stay in the world. */
+  onPickup?: Pickup;
+  dragonDefeated?: boolean;
+  starSeedsCollected?: Iterable<string>;
+}
+
+export class MobManager {
+  readonly registry: MobRegistry;
+  readonly eventBus: EventBus;
+  readonly items: ItemRegistry;
+  readonly particles: ParticleSystem;
+  readonly drops: DroppedItemManager;
+  /** The manager owns combat and advances projectiles in update(). */
+  readonly combat: CombatSystem;
+  readonly starSeedsCollected: Set<string>;
+  dragonDefeated: boolean;
+  heldItemId: string | null = null;
+  private mobs = new Set<MobEntity>();
+  private handled = new Set<string>();
+  private crystals = new Map<string, Vec3>();
+  private fountainY?: number;
+  private ctx?: MobUpdateContext;
+  private activeDimension?: DimensionId;
+  private time = 0;
+  private nextNightSpawn = 0;
+  private adapter?: SpawnAdapter;
+  private hadBossBar = false;
+  private lastHurtCooldown?: number;
+  private pendingGround = new Set<MobEntity>();
+  private subscriptions: (() => void)[] = [];
+  constructor(private options: MobManagerOptions = {}) {
+    this.registry = options.registry ?? registerDefaultMobs(new MobRegistry());
+    this.eventBus = options.eventBus ?? createEventBus();
+    this.items = options.items ?? new ItemRegistry();
+    for (const [id, name] of [
+      ['raw_mutton', '생 양고기'],
+      ['raw_beef', '생 소고기'],
+      ['raw_chicken', '생 닭고기']
+    ]) {
+      if (!this.items.get(id))
+        this.items.registerCustomItem({
+          id,
+          name,
+          category: 'food',
+          foodRestore: 2,
+          maxStack: 64,
+          iconColor: '#e18b89'
+        });
+    }
+    this.particles = options.particles ?? new ParticleSystem(options.scene);
+    this.starSeedsCollected = new Set(options.starSeedsCollected);
+    this.dragonDefeated = options.dragonDefeated ?? false;
+    this.drops = new DroppedItemManager(this.eventBus, options.scene, this.items);
+    this.combat = new CombatSystem(() => this.context(), options.scene);
+    this.subscriptions.push(
+      this.eventBus.on('block:broken', (p) => {
+        const ctx = this.ctx;
+        if (
+          !ctx ||
+          !p.byPlayer ||
+          ctx.world.dimension !== p.dimension ||
+          ctx.player.dimension !== p.dimension ||
+          !ctx.blocks.get(p.blockId).piglinGuardedGold
+        )
+          return;
+        const witnesses = this.getMobsInRadius(p, 18, p.dimension).filter((m) => m instanceof Piglin);
+        if (witnesses.length) triggerPiglinPackAggro(ctx, p, 'gold_mine');
+      }),
+      this.eventBus.on('dragon:defeated', () => {
+        this.dragonDefeated = true;
+        this.hadBossBar = false;
+        this.combat.clearProjectiles();
+      }),
+      this.eventBus.on('dimension:changed', (e) => this.switchDimension(e.to))
+    );
+  }
+  private switchDimension(dim: DimensionId) {
+    if (this.activeDimension === dim) return;
+    if (this.activeDimension === 'end') this.hideBossBar();
+    this.activeDimension = dim;
+    this.combat.clearProjectiles();
+    this.ctx = undefined;
+    this.lastHurtCooldown = undefined;
+    for (const m of this.mobs) if (m.mesh) m.mesh.visible = m.alive && m.dimension === dim;
+  }
+  private hideBossBar() {
+    this.eventBus.emit('bossbar:update', {
+      visible: false,
+      title: '엔더드래곤',
+      hp: 0,
+      maxHp: 200,
+      color: '#bc54ee'
+    });
+    this.hadBossBar = false;
+  }
+  context() {
+    if (!this.ctx) throw new Error('Call MobManager.update before combat');
+    return this.ctx;
+  }
+  spawnMob(type: string, p: Vec3, dim: DimensionId, data?: MobData) {
+    const m = this.registry.create(type, p, dim, data);
+    this.mobs.add(m);
+    if (m.mesh) {
+      m.mesh.visible = this.activeDimension === undefined || dim === this.activeDimension;
+      this.options.scene?.add(m.mesh);
+    }
+    if (m instanceof EnderDragonEntity) this.fountainY = m.fountainY;
+    if (type === 'end_crystal' && dim === 'end') {
+      const location = above(p, 0);
+      this.crystals.set([p.x, p.y, p.z].join(), location);
+    }
+    return m;
+  }
+  listInDimension(dim: DimensionId) {
+    return [...this.mobs].filter((m) => m.alive && m.dimension === dim);
+  }
+  getMobsInRadius(pos: Vec3, radius: number, dim: DimensionId = this.context().world.dimension) {
+    return this.listInDimension(dim).filter((m) => distance(m, pos) <= radius);
+  }
+  damageMob(m: MobEntity, damage: number, source: DamageSource = 'player') {
+    const ctx = this.context();
+    if (m.dimension === ctx.world.dimension && this.mobs.has(m) && m.alive)
+      m.onHit({ ...ctx, damage, source });
+  }
+  createSpawnAdapter(
+    getTimeOfDay: SpawnAdapter['timeOfDay'],
+    getDifficulty: SpawnAdapter['difficulty']
+  ): SpawnAdapter {
+    const countNearby: SpawnAdapter['countNearby'] = (type, p, dim) =>
+      this.getMobsInRadius(p, 32, dim).filter((m) => m.type === type).length;
+    this.adapter = {
+      timeOfDay: getTimeOfDay,
+      difficulty: getDifficulty,
+      countNearby,
+      spawnPack: (rule, count, pos, dim) => {
+        const def = this.registry.get(rule.mobType);
+        if (!def || (!def.spawnInPeaceful && getDifficulty() === 'peaceful')) return;
+        const max = Math.min(count, rule.maxPack, rule.maxPerArea - countNearby(def.type, pos, dim));
+        for (let i = 0; i < max; i++) {
+          const m = this.spawnMob(
+            def.type,
+            { x: pos.x + (i % 2), y: pos.y, z: pos.z + Math.floor(i / 2) },
+            dim
+          );
+          if (i) this.pendingGround.add(m);
+        }
+      }
+    };
+    return this.adapter;
+  }
+  // ChunkManager only rolls new chunks. Reuse their rules when night falls in place.
+  private spawnAtNight(ctx: MobUpdateContext) {
+    const { world, player, blocks, difficulty } = ctx;
+    const adapter = this.adapter;
+    if (!adapter || world.dimension !== 'overworld' || !ctx.isNight || difficulty === 'peaceful') return;
+    if (this.time < this.nextNightSpawn) return;
+    this.nextNightSpawn = this.time + 12;
+    const start = Math.random() * Math.PI * 2;
+    for (let i = 0; i < 8; i++) {
+      const a = start + (i * Math.PI) / 4;
+      const x = Math.floor(player.x + Math.sin(a) * 16),
+        z = Math.floor(player.z + Math.cos(a) * 16);
+      const y = world.getSurfaceY(x, z) + 1;
+      const ground = blocks.get(world.getBlock(x, y - 1, z));
+      if (
+        !ground.solid ||
+        ground.contactDamage ||
+        Math.abs(y - player.y) > 8 ||
+        world.getBlock(x, y, z) ||
+        world.getBlock(x, y + 1, z)
+      )
+        continue;
+      const p = { x: x + 0.5, y, z: z + 0.5 };
+      const rules = world
+        .getBiomeAt(x, z)
+        .spawns.filter(
+          (rule) =>
+            rule.timeOfDay === 'night' &&
+            rule.weight > 0 &&
+            (rule.minDifficulty !== 'normal' || difficulty === 'normal') &&
+            this.registry.get(rule.mobType)?.hostile &&
+            adapter.countNearby(rule.mobType, p, world.dimension) + rule.minPack <= rule.maxPerArea
+        );
+      let n = Math.random() * rules.reduce((sum, r) => sum + r.weight, 0);
+      const rule = rules.find((r) => (n -= r.weight) < 0);
+      if (rule) {
+        adapter.spawnPack(rule, rule.minPack, p, world.dimension);
+        break;
+      }
+    }
+  }
+  private markers({ world, difficulty }: MobUpdateContext) {
+    for (const m of world.getMarkers()) {
+      if (m.dimension !== world.dimension) continue;
+      const key = m.dimension + '/' + m.id;
+      if (this.handled.has(key)) continue;
+      const pos = { x: Math.floor(m.x) + 0.5, y: m.y, z: Math.floor(m.z) + 0.5 };
+      if (m.type === 'villager_spawn') this.spawnMob('villager', pos, m.dimension, m.data);
+      else if (m.type === 'star_seed') {
+        if (this.starSeedsCollected.has(m.id)) continue;
+        if (!this.drops.listInDimension(m.dimension).some((d) => d.markerId === m.id))
+          this.drops.spawn('star_seed', 1, pos, m.dimension, { x: 0, y: 0, z: 0 }).markerId = m.id;
+        continue;
+      } else if (m.type === 'mob_pack' && typeof m.data?.mobType === 'string') {
+        const type = m.data.mobType,
+          def = this.registry.get(type);
+        if (!def || (!def.spawnInPeaceful && difficulty === 'peaceful')) continue;
+        const count = typeof m.data.count === 'number' ? m.data.count : 1;
+        for (let i = 0; i < count; i++) this.spawnMob(type, { ...pos, x: pos.x + i }, m.dimension, m.data);
+      } else if (m.dimension === 'end' && m.type === 'end_crystal') {
+        this.crystals.set([pos.x, pos.y, pos.z].join(), pos);
+        if (!this.dragonDefeated) this.spawnMob('end_crystal', pos, 'end');
+      } else if (m.dimension === 'end' && m.type === 'dragon_fountain') {
+        this.fountainY = m.y;
+        if (!this.dragonDefeated && !this.listInDimension('end').some((e) => e.type === 'ender_dragon'))
+          this.summon(m.y);
+      }
+      this.handled.add(key);
+    }
+  }
+  private summon(y: number) {
+    return this.spawnMob('ender_dragon', { x: 21, y: y + 16, z: 0 }, 'end', { fountainY: y });
+  }
+  resummonDragon() {
+    const { world } = this.context();
+    if (world.dimension !== 'end' || this.fountainY === undefined || !this.dragonDefeated) return null;
+    const dragon = EnderDragonEntity.resummonDragon(this.context(), this.fountainY, this.crystals.values());
+    if (dragon) {
+      this.combat.clearProjectiles();
+      this.dragonDefeated = false;
+    }
+    return dragon;
+  }
+  private damagePlayer(p: PlayerState, amount: number, source: string) {
+    if (p.gameMode === 'creative' || p.difficulty === 'peaceful' || p.hurtCooldown > 0 || p.hp <= 0) return;
+    let armor = 0;
+    for (const id of Object.values(p.equipment))
+      if (typeof id === 'string') armor += this.items.get(id)?.armorDefense ?? 0;
+    const damage = amount * (1 - Math.min(20, armor) * 0.04) * (p.difficulty === 'easy' ? 0.65 : 1);
+    p.hp = Math.max(0, p.hp - damage);
+    p.hurtCooldown = 0.6;
+    this.eventBus.emit('player:damaged', { amount: damage, source });
+    this.eventBus.emit('sound:play', { kind: 'hurt' });
+  }
+  private respawn(p: PlayerState) {
+    const target = p.spawnPoint;
+    Object.assign(p, {
+      hp: p.maxHp,
+      hunger: p.maxHunger,
+      hurtCooldown: 2,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      isGliding: false,
+      isFlying: false,
+      inLava: false,
+      inWater: false
+    });
+    if (target.dimension === p.dimension) Object.assign(p, above(target, 0));
+    else
+      this.eventBus.emit('dimension:request_travel', {
+        targetDimension: target.dimension,
+        targetPos: above(target, 0)
+      });
+  }
+  update(dt: number, world: WorldAccess, blocks: BlockRegistry, player: PlayerState, isNight: boolean) {
+    if (world.dimension !== player.dimension || dt < 0 || !Number.isFinite(dt)) return;
+    const dim = world.dimension;
+    this.switchDimension(dim);
+    // PlayerController normally decrements this counter before update.
+    // In a headless loop without a controller, advance it only if unchanged.
+    if (player.hurtCooldown === this.lastHurtCooldown && player.hurtCooldown > 0)
+      player.hurtCooldown = Math.max(0, player.hurtCooldown - dt);
+    this.time += dt;
+    const ctx: MobUpdateContext = {
+      dt,
+      world,
+      blocks,
+      player,
+      isNight,
+      difficulty: player.difficulty,
+      time: this.time,
+      heldItemId: this.options.getHeldItemId ? this.options.getHeldItemId() : this.heldItemId,
+      eventBus: this.eventBus,
+      items: this.items,
+      particles: this.particles,
+      spawnMob: (type, p, d, data) => this.spawnMob(type, p, d, data),
+      spawnDrop: (item, count, p, d, vel) => {
+        this.drops.spawn(item, count, p, d, vel).barterable = false;
+      },
+      getMobsInRadius: (p, r) =>
+        this.getMobsInRadius(p, r, dim).filter(
+          (m) => player.difficulty !== 'peaceful' || this.registry.get(m.type)?.spawnInPeaceful
+        ),
+      damagePlayer: (amount, source) => this.damagePlayer(player, amount, source),
+      shoot: (...args) => this.combat.shoot(...args),
+      takeGold: (p) => this.drops.takeGold(p, dim)
+    };
+    this.ctx = ctx;
+    this.markers(ctx);
+    if (isNight) this.spawnAtNight(ctx);
+    else this.nextNightSpawn = 0;
+    const onIsland = dim === 'end' && Math.hypot(player.x, player.z) <= 100;
+    if (!onIsland && this.hadBossBar) this.hideBossBar();
+    for (const m of [...this.mobs]) {
+      if (!m.alive) {
+        this.pendingGround.delete(m);
+        m.dispose();
+        this.mobs.delete(m);
+        continue;
+      }
+      if (m.dimension !== dim) continue;
+      const enabled = player.difficulty !== 'peaceful' || this.registry.get(m.type)?.spawnInPeaceful;
+      const boss = m.type === 'ender_dragon' || m.type === 'end_crystal';
+      const nearby = boss ? onIsland : distance(m, player) <= 64;
+      if (nearby && m.type === 'ender_dragon') this.hadBossBar = true;
+      if (m.mesh) m.mesh.visible = !!enabled && nearby;
+      if (enabled && nearby) {
+        if (this.pendingGround.delete(m)) {
+          const landing = safeLanding(ctx, m, Math.ceil(m.height));
+          if (landing) Object.assign(m, landing);
+        }
+        m.update(ctx);
+      }
+    }
+    this.combat.update(dt);
+    this.drops.update(dt, world, blocks, player, (id, n, markerId) => {
+      if (!this.options.onPickup || this.options.onPickup(id, n) === false) return false;
+      if (markerId) this.starSeedsCollected.add(markerId);
+      return true;
+    });
+    if (!this.options.particles) this.particles.update(dt, player);
+    this.lastHurtCooldown = player.hurtCooldown;
+    if (player.hp <= 0) {
+      this.respawn(player);
+      this.lastHurtCooldown = player.hurtCooldown;
+    }
+  }
+  dispose() {
+    this.subscriptions.forEach((off) => off());
+    this.subscriptions = [];
+    this.combat.dispose();
+    this.drops.dispose();
+    for (const m of this.mobs) m.dispose();
+    this.mobs.clear();
+    this.pendingGround.clear();
+    this.handled.clear();
+    this.crystals.clear();
+    if (!this.options.particles) this.particles.dispose();
+    this.ctx = undefined;
+  }
+}

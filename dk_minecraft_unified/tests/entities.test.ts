@@ -1,0 +1,668 @@
+import { PlayerController } from '../src/engine/playerController';
+import { describe, expect, it, vi, afterEach } from 'vitest';
+import * as THREE from 'three';
+import {
+  CORE_BLOCKS as B,
+  type DimensionId,
+  type PlayerState,
+  type Vec3,
+  type WorldAccess,
+  type WorldMarker
+} from '../src/core/contracts';
+import { BlockRegistry } from '../src/core/registries';
+import { createEventBus } from '../src/core/eventBus';
+import { MobManager } from '../src/entities/mobManager';
+import { MobRegistry, registerDefaultMobs } from '../src/entities/mobRegistry';
+import { barterRewards } from '../src/entities/mobs/piglin';
+import { MagmaCube } from '../src/entities/mobs/magmaCube';
+import { PassiveAnimal } from '../src/entities/mobs/passiveAnimals';
+import { EndCrystalEntity, EnderDragonEntity } from '../src/entities/mobs/enderDragon';
+import { BiomeRegistry } from '../src/world/biomeRegistry';
+import { ChunkManager } from '../src/world/chunkManager';
+
+const pos = (x = 0, z = 0, y = 10): Vec3 => ({ x, y, z });
+const forward = { x: 0, y: 0, z: -1 };
+const cleanup: MobManager[] = [];
+afterEach(() => {
+  for (const m of cleanup.splice(0)) m.dispose();
+  vi.restoreAllMocks();
+});
+function setup(dim: DimensionId = 'overworld', pickup?: (id: string, n: number) => boolean) {
+  const bus = createEventBus(),
+    blocks = new BlockRegistry(),
+    scene = new THREE.Scene();
+  const mgr = new MobManager({ eventBus: bus, scene, onPickup: pickup });
+  cleanup.push(mgr);
+  const player: PlayerState = {
+    ...pos(),
+    dimension: dim,
+    yaw: 0,
+    pitch: 0,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    hp: 20,
+    maxHp: 20,
+    hunger: 20,
+    maxHunger: 20,
+    xp: 0,
+    level: 1,
+    onGround: true,
+    inWater: false,
+    inLava: false,
+    isGliding: false,
+    isFlying: false,
+    isSneaking: false,
+    rocketBoostTimer: 0,
+    hurtCooldown: 0,
+    spawnPoint: { dimension: dim, ...pos(6) },
+    gameMode: 'survival',
+    difficulty: 'normal',
+    cameraMode: 'first_person',
+    equipment: {
+      helmet: 'golden_helmet',
+      chestplate: null,
+      leggings: null,
+      boots: null,
+      elytraEquipped: false
+    }
+  };
+  const edits = new Map<string, number>(),
+    markers: WorldMarker[] = [];
+  const world: WorldAccess = {
+    dimension: dim,
+    seed: 21,
+    getBlock: (x, y, z) => edits.get([x, y, z].join()) ?? (y < 10 ? B.GRASS : B.AIR),
+    setBlock: (x, y, z, id) => {
+      edits.set([x, y, z].join(), id);
+    },
+    getMeta: () => 0,
+    setMeta: () => {},
+    getLight: () => ({ sky: 15, block: 0, combined: 15 }),
+    getBiomeAt: () => {
+      throw new Error('No biome required');
+    },
+    getSurfaceY: () => 9,
+    getMarkers: (type) => markers.filter((m) => !type || m.type === type),
+    addMarker: (m) => {
+      const marker = { ...m, id: String(markers.length), dimension: dim };
+      markers.push(marker);
+      return marker;
+    },
+    removeMarker: (id) => {
+      const i = markers.findIndex((m) => m.id === id);
+      if (i >= 0) markers.splice(i, 1);
+    },
+    ensureChunksAround: () => {},
+    findBiomeCoordinates: () => null
+  };
+  const tick = (dt = 0.016, night = true) => mgr.update(dt, world, blocks, player, night);
+  const spawn = (type: string, p = pos(0, -2), data?: Record<string, unknown>) =>
+    mgr.spawnMob(type, p, dim, data);
+  const mobs = (type: string) => mgr.listInDimension(dim).filter((m) => m.type === type);
+  const drops = (id: string) =>
+    mgr.drops
+      .listInDimension(dim)
+      .filter((d) => d.itemId === id)
+      .reduce((sum, d) => sum + d.count, 0);
+  const interact = (item: string, p = pos(0, 0, 10.8), consume = vi.fn(() => true)) =>
+    mgr.combat.tryInteractMob(p, forward, item, consume);
+  tick(0);
+  return { bus, blocks, scene, mgr, player, world, tick, spawn, mobs, drops, interact };
+}
+
+describe('MobRegistry and ChunkManager', () => {
+  it('builds all models headlessly and accepts additional factories', () => {
+    const r = registerDefaultMobs(new MobRegistry());
+    expect(r.listAll()).toHaveLength(14);
+    for (const def of r.listAll()) {
+      const m = r.create(def.type, pos(), 'overworld');
+      expect(m.type).toBe(def.type);
+      expect(m.mesh?.children.length).toBeGreaterThan(0);
+      m.dispose();
+    }
+    const def = r.get('sheep')!;
+    r.register({
+      ...def,
+      type: 'custom',
+      create: (p, d) => ({
+        ...def.create(p, d),
+        type: 'custom',
+        update() {},
+        onHit() {},
+        dispose() {
+          this.mesh?.clear();
+        }
+      })
+    });
+    expect(r.create('custom', pos(), 'end').type).toBe('custom');
+    expect(() => r.register(def)).toThrow();
+    expect(() => r.create('unknown', pos(), 'end')).toThrow();
+  });
+  it('directly supports a real chunk spawn adapter and peaceful filtering', () => {
+    const { mgr, blocks } = setup();
+    const biomes = new BiomeRegistry();
+    biomes.register({
+      id: 'test',
+      name: '목장',
+      englishName: 'Farm',
+      dimension: 'overworld',
+      description: '',
+      previewColor: '#eee',
+      climate: { temperature: 0, humidity: 0, continentalness: 0 },
+      atmosphere: {
+        skyColor: '#fff',
+        fogColor: '#fff',
+        fogNear: 2,
+        fogFar: 80,
+        ambientColor: '#fff',
+        ambientIntensity: 1,
+        sunColor: '#fff',
+        sunIntensity: 1
+      },
+      surface: {
+        topBlock: 'grass',
+        subBlock: 'dirt',
+        stoneBlock: 'stone',
+        baseHeight: 50,
+        heightAmplitude: 0,
+        caveDensity: 0
+      },
+      spawns: [{ mobType: 'cow', weight: 1, minPack: 2, maxPack: 2, maxPerArea: 2 }]
+    });
+    const adapter = mgr.createSpawnAdapter(
+      () => 'day',
+      () => 'peaceful'
+    );
+    const world = new ChunkManager({ blocks, biomes, seed: 22, dimension: 'overworld', mobs: adapter });
+    world.ensureChunksAround(0, 0, 0);
+    expect(adapter.countNearby('cow', pos(8, 8, 51), 'overworld')).toBe(2);
+    adapter.spawnPack(
+      { mobType: 'zombie', weight: 1, minPack: 1, maxPack: 2, maxPerArea: 2 },
+      2,
+      pos(),
+      'overworld'
+    );
+    expect(mgr.listInDimension('overworld')).toHaveLength(2);
+  });
+  it('handles villager professions, seed pickup, marker deduplication and cleanup', () => {
+    const pickup = vi.fn(() => true);
+    const { mgr, world, bus, mobs, tick, interact, scene } = setup('overworld', pickup);
+    const trade = vi.fn();
+    bus.on('villager:open_trade', trade);
+    world.addMarker({ type: 'villager_spawn', ...pos(0, -2), data: { profession: 'carpenter' } });
+    const seed = world.addMarker({ type: 'star_seed', ...pos() });
+    tick(0.2);
+    tick(0.1);
+    expect(mobs('villager')).toHaveLength(1);
+    expect(interact('', pos(mobs('villager')[0].x, 0, 11))).toBe(true);
+    expect(trade).toHaveBeenCalledWith({ profession: 'carpenter', entityId: mobs('villager')[0].id });
+    expect(mgr.starSeedsCollected.has(seed.id)).toBe(true);
+    expect(pickup).toHaveBeenCalledTimes(1);
+    mgr.dispose();
+    bus.emit('item:spawn_drop', { ...pos(), itemId: 'arrow', count: 1, dimension: 'overworld' });
+    expect(scene.children).toHaveLength(0);
+  });
+});
+
+describe('Piglin rules', () => {
+  it('uses gold armor in every slot and only detects within 14 blocks', () => {
+    const { player, spawn, tick, bus } = setup('nether');
+    const aggro = vi.fn();
+    bus.on('piglin:aggro', aggro);
+    const pig = spawn('piglin', pos(14), { variant: 'melee' });
+    tick(0);
+    expect(pig.aiState).toBe('neutral');
+    player.equipment.helmet = null;
+    player.equipment.boots = 'golden_boots';
+    tick(0);
+    expect(pig.aiState).toBe('neutral');
+    player.equipment.boots = null;
+    player.x = -0.01;
+    tick(0);
+    expect(pig.aiState).toBe('neutral');
+    player.x = 0;
+    tick(0);
+    tick(0);
+    expect(pig.aiState).toBe('angry');
+    expect(aggro).toHaveBeenCalledTimes(1);
+    expect(aggro).toHaveBeenCalledWith({ reason: 'no_gold_armor', count: 1 });
+    player.equipment.helmet = 'golden_helmet';
+    tick();
+    expect(pig.aiState).toBe('neutral');
+  });
+  it('rallies only the same dimension through 32 blocks even for a lethal hit', () => {
+    const { mgr, bus, spawn, tick } = setup('nether');
+    const aggro = vi.fn();
+    bus.on('piglin:aggro', aggro);
+    const pig = spawn('piglin', pos()),
+      near = spawn('piglin', pos(32)),
+      far = spawn('piglin', pos(32.01));
+    const other = mgr.spawnMob('piglin', pos(), 'end');
+    mgr.damageMob(pig, 100);
+    expect(aggro).toHaveBeenCalledWith({ reason: 'attack', count: 2 });
+    tick();
+    expect(near.aiState).toBe('angry');
+    expect(near.vx).toBeLessThan(0);
+    expect(far.aiState).toBe('neutral');
+    expect(other.aiState).toBe('neutral');
+  });
+  it.each([B.GOLD_ORE, B.GOLD_BLOCK, B.GILDED_BLACKSTONE, B.NETHER_GOLD_ORE])(
+    'checks guarded block %i and requires a witness',
+    (blockId) => {
+      const { spawn, bus } = setup('nether');
+      const aggro = vi.fn();
+      bus.on('piglin:aggro', aggro);
+      const distant = spawn('piglin', pos(31));
+      const e = { ...pos(), dimension: 'nether', blockId, byPlayer: true };
+      bus.emit('block:broken', e);
+      spawn('piglin', pos(18));
+      bus.emit('block:broken', { ...e, byPlayer: false });
+      bus.emit('block:broken', { ...e, blockId: B.STONE });
+      bus.emit('block:broken', { ...e, dimension: 'end' });
+      expect(aggro).not.toHaveBeenCalled();
+      bus.emit('block:broken', e);
+      expect(aggro).toHaveBeenCalledWith({ reason: 'gold_mine', count: 2 });
+      expect(distant.aiState).toBe('angry');
+    }
+  );
+  it('consumes one ingot, waits 2.5 seconds and throws one reward', () => {
+    const { spawn, bus, interact, tick, drops } = setup('nether');
+    const pig = spawn('piglin');
+    const paid = vi.fn(() => true),
+      rewards: string[] = [];
+    bus.on('piglin:bartered', (e) => rewards.push(e.rewardItem));
+    expect(
+      interact(
+        'gold_ingot',
+        undefined,
+        vi.fn(() => false)
+      )
+    ).toBe(false);
+    expect(interact('gold_ingot', undefined, paid)).toBe(true);
+    expect(interact('gold_ingot', undefined, paid)).toBe(false);
+    expect(paid).toHaveBeenCalledTimes(1);
+    expect(paid).toHaveBeenCalledWith('gold_ingot', 1);
+    tick(2.49);
+    expect(pig.aiState).toBe('bartering');
+    expect(rewards).toHaveLength(0);
+    tick(0.01);
+    expect(rewards).toHaveLength(1);
+    expect(barterRewards).toContain(rewards[0]);
+    expect(drops(rewards[0])).toBe(1);
+  });
+  it('shares one thrown ingot between two bidders without double consumption', () => {
+    const { spawn, bus, tick, mobs, drops } = setup('nether');
+    spawn('piglin');
+    spawn('piglin', pos(1, -2));
+    bus.emit('item:spawn_drop', { itemId: 'gold_ingot', count: 1, dimension: 'nether', ...pos(0, -2) });
+    tick();
+    expect(drops('gold_ingot')).toBe(0);
+    expect(mobs('piglin').filter((p) => p.aiState === 'bartering')).toHaveLength(1);
+  });
+});
+
+describe('magma and the End', () => {
+  it('resists lava and fire, stretches 8 slices and splits 1 → 2 → 4', () => {
+    const { mgr, spawn, tick, mobs, drops, world } = setup('nether');
+    world.setBlock(0, 9, -2, B.LAVA);
+    const large = spawn('magma_cube');
+    mgr.damageMob(large, 50, 'fire');
+    mgr.damageMob(large, 50, 'lava');
+    tick(0.1);
+    expect(large.hp).toBe(large.maxHp);
+    expect(large.mesh?.children.filter((o) => o.name.startsWith('slice-'))).toHaveLength(8);
+    tick(0.3);
+    tick(0.15);
+    expect(large.mesh?.getObjectByName('slice-7')?.position.y).toBeGreaterThan(1);
+    for (const size of [3, 2, 1]) {
+      const cubes = mobs('magma_cube');
+      expect(cubes).toHaveLength(2 ** (3 - size));
+      for (const m of cubes) {
+        expect(m).toBeInstanceOf(MagmaCube);
+        expect((m as MagmaCube).size).toBe(size);
+        mgr.damageMob(m, 30);
+      }
+    }
+    expect(drops('magma_cream')).toBe(4);
+  });
+  it('links the nearest crystal, stops healing on destruction and safely resummons', () => {
+    const { mgr, world, mobs, tick, bus, drops, player } = setup('end');
+    world.addMarker({ type: 'dragon_fountain', ...pos() });
+    world.addMarker({ type: 'end_crystal', ...pos(21, 1, 26) });
+    world.addMarker({ type: 'end_crystal', ...pos(-20, 1, 26) });
+    const win = vi.fn(),
+      bar = vi.fn(),
+      explode = vi.spyOn(mgr.particles, 'spawnExplosion');
+    bus.on('dragon:defeated', win);
+    bus.on('bossbar:update', bar);
+    tick(0);
+    const dragon = mobs('ender_dragon')[0] as EnderDragonEntity;
+    const crystals = mobs('end_crystal') as EndCrystalEntity[];
+    mgr.damageMob(dragon, 50);
+    tick(0.5);
+    expect(dragon.hp).toBeGreaterThan(150);
+    expect(crystals.map((c) => c.beam.visible)).toEqual([true, false]);
+    for (const c of crystals) mgr.damageMob(c, 1);
+    expect(explode).toHaveBeenCalledTimes(2);
+    const hp = dragon.hp;
+    tick(0.25);
+    expect(dragon.hp).toBe(hp);
+    expect(bar).toHaveBeenCalledTimes(3);
+    mgr.damageMob(dragon, 300);
+    mgr.damageMob(dragon, 300);
+    expect(win).toHaveBeenCalledTimes(1);
+    expect(world.getBlock(0, 14, 0)).toBe(B.DRAGON_EGG);
+    expect(world.getBlock(1, 10, 0)).toBe(B.END_PORTAL);
+    expect(player.xp).toBeGreaterThan(0);
+    expect(mgr.resummonDragon()?.hp).toBe(dragon.maxHp);
+    expect(mgr.resummonDragon()).toBeNull();
+    tick();
+    expect(mobs('end_crystal')).toHaveLength(2);
+    expect(mobs('ender_dragon')).toHaveLength(1);
+    expect(world.getBlock(1, 10, 0)).toBe(B.AIR);
+    expect(drops('dragon_egg')).toBe(1);
+  });
+  it('dives, launches a lingering cloud and perches within melee reach', () => {
+    const { mgr, spawn, player, tick } = setup('end');
+    const d = spawn('ender_dragon', pos(21, 0, 26), { fountainY: 10 }) as EnderDragonEntity;
+    const breath = vi.spyOn(mgr.particles, 'spawnDragonBreath');
+    for (let i = 0; i < 135; i++) tick(0.1);
+    expect(d.phase).toBe(2);
+    expect(breath.mock.calls.length).toBeGreaterThan(1);
+    for (let i = 0; i < 75; i++) tick(0.1);
+    expect(d.phase).toBe(3);
+    expect(d.x).toBeCloseTo(0);
+    expect(d.z).toBeCloseTo(0);
+    expect(d.hitSpheres().length).toBeGreaterThan(6);
+    player.z = 5;
+    tick(0.01);
+    expect(mgr.combat.performMeleeAttack(pos(0, 5, 12), forward, 'netherite_sword')).toBe(1);
+    expect(d.hp).toBe(192);
+  });
+  it('takes a direct arrow hit on a crystal and does not shoot through blocks', () => {
+    const { mgr, spawn, tick, world } = setup('end');
+    const c = spawn('end_crystal', pos(0, -5));
+    world.setBlock(0, 11, -2, B.STONE);
+    const shoot = () => {
+      mgr.combat.fireArrow(pos(0, 0, 11.05), forward);
+      tick(0.3);
+    };
+    shoot();
+    expect(c.alive).toBe(true);
+    world.setBlock(0, 11, -2, B.AIR);
+    shoot();
+    expect(c.alive).toBe(false);
+  });
+  it('uses eye direction, rejects water landings and drops pearls', () => {
+    const { mgr, spawn, player, tick, drops, world } = setup('end');
+    const e = spawn('enderman', pos(0, -8));
+    player.yaw = Math.PI;
+    tick(0);
+    expect(e.aiState).toBe('idle');
+    player.yaw = 0;
+    player.pitch = Math.atan2(1.02, 8);
+    tick(0);
+    expect(e.aiState).toBe('angry');
+    for (let x = -6; x <= 6; x++) for (let z = -14; z <= -2; z++) world.setBlock(x, 10, z, B.WATER);
+    mgr.damageMob(e, 1);
+    expect(e.x).toBe(0);
+    expect(e.z).toBe(-8);
+    mgr.damageMob(e, 50);
+    expect([1, 2]).toContain(drops('ender_pearl'));
+  });
+});
+
+describe('farm, loot and combat', () => {
+  it('shears without damage, regrows wool only on grass, breeds once and respects cooldown', () => {
+    const { mgr, world, bus, spawn, mobs, tick, drops, interact } = setup();
+    const a = spawn('sheep') as PassiveAnimal;
+    const hearts = vi.spyOn(mgr.particles, 'spawnHearts'),
+      badge = vi.fn(),
+      codex = vi.fn();
+    bus.on('badge:unlocked', badge);
+    bus.on('codex:unlocked', codex);
+    expect(interact('shears')).toBe(true);
+    expect(interact('shears')).toBe(false);
+    expect(a.hp).toBe(a.maxHp);
+    expect(a.hasWool).toBe(false);
+    expect(drops('wool_white')).toBe(3);
+    mgr.heldItemId = 'wheat';
+    world.setBlock(0, 9, -2, B.DIRT);
+    const ground = vi.spyOn(world, 'getBlock').mockImplementation((_x, y) => (y < 10 ? B.DIRT : B.AIR));
+    tick(23);
+    expect(a.hasWool).toBe(false);
+    ground.mockRestore();
+    world.setBlock(0, 9, -2, B.GRASS);
+    tick(23);
+    expect(a.hasWool).toBe(true);
+    a.z = -2;
+    spawn('sheep', pos(1, -2));
+    expect(interact('wheat')).toBe(true);
+    expect(interact('wheat', pos(1, 0, 10.8))).toBe(true);
+    tick();
+    tick();
+    expect(mobs('sheep').filter((m) => m.isBaby)).toHaveLength(1);
+    expect(hearts).toHaveBeenCalledTimes(3);
+    expect(badge).toHaveBeenCalledTimes(1);
+    expect(codex).toHaveBeenCalledWith({ key: 'baby_animal' });
+    expect(a.breedCooldown).toBeGreaterThan(0);
+    expect(interact('wheat')).toBe(false);
+    mgr.damageMob(a, 1);
+    expect(a.aiState).toBe('flee');
+    expect(a.hurtFlashTimer).toBeGreaterThan(0);
+    mgr.damageMob(a, 20);
+    expect(drops('raw_mutton')).toBe(1);
+    expect(drops('wool_white')).toBe(5);
+    expect(mgr.items.get('raw_mutton')?.category).toBe('food');
+  });
+  it.each([
+    ['pig', 'carrot'],
+    ['cow', 'wheat'],
+    ['chicken', 'wheat_seeds']
+  ])('lures %s with %s at nine blocks', (type, food) => {
+    const { mgr, spawn, tick } = setup();
+    const animal = spawn(type, pos(9));
+    mgr.heldItemId = food;
+    tick(0.1);
+    expect(animal.aiState).toBe('follow');
+    expect(animal.x).toBeLessThan(9);
+    mgr.heldItemId = null;
+    tick(0.1);
+    expect(animal.aiState).toBe('idle');
+  });
+  it('bounces, rejects pickup for a full bag, emits once on success and expires at 300 seconds', () => {
+    const pickup = vi.fn(() => false);
+    const { mgr, bus, drops, tick } = setup('overworld', pickup);
+    const picked = vi.fn(),
+      sound = vi.fn();
+    bus.on('item:picked', picked);
+    bus.on('sound:play', sound);
+    const item = mgr.drops.spawn('gold_nugget', 1, pos(5, 0, 11), 'overworld', { x: 0, y: 0, z: 0 });
+    tick(0.4);
+    expect(item.vy).toBeGreaterThan(0);
+    expect(item.mesh.rotation.y).toBeGreaterThan(0);
+    bus.emit('item:spawn_drop', { ...pos(1.5), dimension: 'overworld', itemId: 'wheat', count: 3 });
+    tick(0.6);
+    expect(pickup).toHaveBeenCalled();
+    expect(drops('wheat')).toBe(3);
+    expect(picked).not.toHaveBeenCalled();
+    pickup.mockReturnValue(true);
+    tick(0.1);
+    tick(0.1);
+    expect(picked).toHaveBeenCalledTimes(1);
+    expect(picked).toHaveBeenCalledWith({ itemId: 'wheat', count: 3 });
+    expect(sound).toHaveBeenCalledWith({ kind: 'pickup' });
+    expect(drops('wheat')).toBe(0);
+    tick(300);
+    expect(drops('gold_nugget')).toBe(0);
+    expect(item.mesh.parent).toBeNull();
+  });
+  it('teleports a pearl throw to a supported dry cell and skips unsafe void impacts', () => {
+    const { mgr, player, tick, world } = setup();
+    mgr.combat.throwEnderPearl(pos(0, 0, 11.62), { x: 0, y: -0.3, z: -1 });
+    tick(0.6);
+    expect(player.z).toBeLessThan(-2);
+    expect(player.y).toBe(10);
+    const previous = player.z;
+    vi.spyOn(world, 'getBlock').mockImplementation((_x, y) => (y < 10 ? B.MAGMA_BLOCK : B.AIR));
+    mgr.combat.throwEnderPearl(pos(0, previous, 11.62), { x: 0, y: -0.3, z: -1 });
+    tick(0.6);
+    expect(player.z).toBe(previous);
+  });
+  it('sweeps in front, checks line of sight and uses weapon attackDamage', () => {
+    const { spawn, mgr, world } = setup();
+    const a = spawn('zombie'),
+      b = spawn('skeleton', pos(1, -2)),
+      behind = spawn('creeper', pos(0, 2));
+    const arc = vi.spyOn(mgr.particles, 'spawnSwordArc');
+    expect(mgr.combat.performMeleeAttack(pos(0, 0, 11), forward, 'netherite_sword')).toBe(2);
+    expect(a.hp).toBe(12);
+    expect(b.hp).toBe(12);
+    expect(behind.hp).toBe(20);
+    expect(arc).toHaveBeenCalledTimes(1);
+    world.setBlock(0, 11, -1, B.STONE);
+    world.setBlock(0, 10, -1, B.STONE);
+    expect(mgr.combat.performMeleeAttack(pos(0, 0, 11), forward, 'iron_axe')).toBe(0);
+  });
+  it('calms a 28-block lantern pack with one gift', () => {
+    const { spawn, mgr, drops, interact } = setup('nether');
+    const tail = spawn('lanterntail'),
+      ally = spawn('lanterntail', pos(28, -2)),
+      far = spawn('lanterntail', pos(29, -2));
+    mgr.damageMob(tail, 1);
+    expect(ally.aiState).toBe('angry');
+    expect(far.aiState).toBe('idle');
+    expect(interact('gold_nugget')).toBe(true);
+    expect(ally.aiState).toBe('idle');
+    expect(drops('apple')).toBe(1);
+  });
+  it.each(['skeleton', 'piglin'])('%s fires an arrow and armor mitigates incoming damage', (type) => {
+    const { spawn, tick, bus, player } = setup();
+    player.equipment.helmet = 'iron_helmet';
+    const hurt = vi.fn();
+    bus.on('player:damaged', hurt);
+    spawn(type, pos(0, -8), { variant: 'ranged' });
+    tick(0.5);
+    expect(hurt).toHaveBeenCalledTimes(1);
+    expect(player.hp).toBeGreaterThan(type === 'piglin' ? 16 : 17);
+    expect(player.hp).toBeLessThan(20);
+  });
+  it('respawns a survival player with equipment intact and prevents daylight attacks', () => {
+    const { spawn, tick, player } = setup();
+    spawn('zombie', pos(0, -1));
+    player.hp = 1;
+    tick(0.01, false);
+    expect(player.hp).toBe(1);
+    tick();
+    expect(player.hp).toBe(20);
+    expect(player.x).toBe(6);
+    expect(player.equipment.helmet).toBe('golden_helmet');
+  });
+  it('leaves terrain intact on a creeper blast', () => {
+    const { spawn, tick, world, player } = setup();
+    const edits = vi.spyOn(world, 'setBlock');
+    const c = spawn('creeper', pos(0, -1));
+    tick(1);
+    expect(c.mesh?.scale.x).toBeGreaterThan(1);
+    tick(0.7);
+    expect(c.alive).toBe(false);
+    expect(player.hp).toBeLessThan(20);
+    expect(edits).not.toHaveBeenCalled();
+  });
+});
+
+describe('live biome integration', () => {
+  it('loads eight spires, retains destroyed crystals on reentry and places the egg on the fountain', () => {
+    const { mgr, player, bus, blocks, world: overworld } = setup();
+    const biomes = new BiomeRegistry();
+    biomes.autoDiscover(blocks, mgr.items);
+    const end = new ChunkManager({ dimension: 'end', seed: 13, biomes, blocks });
+    end.ensureChunksAround(0, 0, 3);
+    const enter = () => {
+      Object.assign(player, pos(0, 22, 66), { dimension: 'end' });
+      bus.emit('dimension:changed', { from: 'overworld', to: 'end' });
+      mgr.update(0.016, end, blocks, player, false);
+    };
+    const crystals = () => mgr.listInDimension('end').filter((m) => m.type === 'end_crystal');
+    enter();
+    expect(crystals()).toHaveLength(8);
+    mgr.damageMob(crystals()[0], 1);
+    player.dimension = 'overworld';
+    bus.emit('dimension:changed', { from: 'end', to: 'overworld' });
+    mgr.update(0.016, overworld, blocks, player, false);
+    expect(crystals().every((m) => !m.mesh?.visible)).toBe(true);
+    enter();
+    expect(crystals()).toHaveLength(7);
+    const dragons = mgr.listInDimension('end').filter((m) => m.type === 'ender_dragon');
+    expect(dragons).toHaveLength(1);
+    mgr.damageMob(dragons[0], 200);
+    expect(end.getBlock(0, 65, 0)).toBe(B.DRAGON_EGG);
+    expect(end.getBlock(0, 64, 0)).toBe(B.BEDROCK);
+    expect(end.getBlock(1, 61, 0)).toBe(B.END_PORTAL);
+    mgr.resummonDragon();
+    expect(crystals()).toHaveLength(8);
+    expect(end.getBlock(0, 65, 0)).toBe(B.AIR);
+  });
+  it('rolls the night table in already loaded terrain at dusk', () => {
+    const { mgr, player, world, blocks } = setup();
+    const biomes = new BiomeRegistry();
+    biomes.autoDiscover(blocks, mgr.items);
+    const plains = biomes.get('plains_sky')!;
+    vi.spyOn(world, 'getBiomeAt').mockReturnValue(plains);
+    mgr.createSpawnAdapter(
+      () => 'night',
+      () => player.difficulty
+    );
+    mgr.update(0.016, world, blocks, player, false);
+    expect(mgr.listInDimension('overworld')).toHaveLength(0);
+    mgr.update(0.016, world, blocks, player, true);
+    const mobs = mgr.listInDimension('overworld');
+    expect(mobs.length).toBeGreaterThan(0);
+    expect(mobs.every((m) => ['zombie', 'creeper', 'skeleton'].includes(m.type))).toBe(true);
+  });
+});
+
+describe('player integration', () => {
+  it('advances immunity once with or without a PlayerController', () => {
+    const { player, world, blocks, spawn, tick } = setup();
+    const controller = new PlayerController(player, world, blocks);
+    spawn('zombie', pos(0, -1));
+    tick();
+    expect(player.hurtCooldown).toBeCloseTo(0.6);
+    controller.update(0.05, {});
+    const remaining = player.hurtCooldown;
+    expect(remaining).toBeLessThan(0.6);
+    tick(0.05);
+    expect(player.hurtCooldown).toBeCloseTo(remaining);
+    tick(0.05);
+    expect(player.hurtCooldown).toBeCloseTo(remaining - 0.05);
+    const hp = player.hp;
+    tick(1.2);
+    expect(player.hp).toBeLessThan(hp);
+  });
+  it('requests travel to a cross-dimension spawn without clearing equipment or XP', () => {
+    const { bus, player, tick, spawn } = setup('nether');
+    const travel = vi.fn();
+    bus.on('dimension:request_travel', travel);
+    player.spawnPoint = { ...pos(8), dimension: 'overworld' };
+    player.hp = 1;
+    player.xp = 17;
+    spawn('magma_cube', pos(0, -1));
+    tick();
+    expect(travel).toHaveBeenCalledWith({ targetDimension: 'overworld', targetPos: pos(8) });
+    expect(player.hp).toBe(player.maxHp);
+    expect(player.xp).toBe(17);
+    expect(player.equipment.helmet).toBe('golden_helmet');
+  });
+  it('makes a manager-owned drop available for pickup only in its own dimension', () => {
+    const { mgr, world, player, blocks } = setup();
+    const accept = vi.fn(() => true);
+    mgr.drops.spawn('emerald', 1, pos(), 'end');
+    mgr.drops.update(1, world, blocks, player, accept);
+    expect(accept).not.toHaveBeenCalled();
+    expect(mgr.drops.listInDimension('end')[0].mesh.visible).toBe(false);
+    mgr.drops.clearDimension('end');
+    expect(mgr.drops.listInDimension('end')).toHaveLength(0);
+  });
+});
