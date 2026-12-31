@@ -157,7 +157,19 @@ export class Hud {
     el.append(box);
     setTimeout(() => box.remove(), badge ? 4200 : 2400);
   }
-  update(g: GameApp, fps: number, touch: boolean) {
+  updateAim(g: GameApp, touch: boolean, aim = g.aim()) {
+    const { mob } = aim;
+    const action = g.hint(aim);
+    const target = mob
+      ? (g.content.registry.get(mob.type)?.name ?? mob.type) + ' ' + Math.ceil(mob.hp) + '/' + mob.maxHp
+      : '';
+    this.read('cross').classList.toggle('combat', !!mob);
+    const hint = this.read('hint');
+    const text = [target, action && (touch ? '사용' : '우클릭') + ' · ' + action].filter(Boolean).join('　');
+    if (hint.hidden === Boolean(text)) hint.hidden = !text;
+    if (hint.textContent !== text) hint.textContent = text;
+  }
+  update(g: GameApp, fps: number) {
     const p = g.player,
       inv = g.inv,
       w = g.world,
@@ -184,9 +196,6 @@ export class Hud {
       this.read('stats').innerHTML =
         `<div aria-label="체력 ${p.hp}">${meter(p.hp, 0)}</div><div aria-label="갑옷 ${armor}">${meter(armor, 1)}</div><div aria-label="배고픔 ${p.hunger}">${meter(p.hunger, 2)}</div><div class="track"><i style="width:${p.xp % 100}%"></i><b>${p.level}</b></div>`;
     }
-    const hint = g.hint();
-    this.read('hint').hidden = !hint;
-    this.read('hint').textContent = (touch ? '사용' : '우클릭') + ' · ' + hint;
     const flight = this.read('flight');
     flight.hidden = !(p.isFlying || p.isGliding);
     if (!flight.hidden)

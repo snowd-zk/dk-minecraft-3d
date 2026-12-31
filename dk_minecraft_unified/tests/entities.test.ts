@@ -1,3 +1,4 @@
+import { raycastVoxel } from '../src/engine/raycaster';
 import { PlayerController } from '../src/engine/playerController';
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import * as THREE from 'three';
@@ -665,4 +666,223 @@ describe('player integration', () => {
     mgr.drops.clearDimension('end');
     expect(mgr.drops.listInDimension('end')).toHaveLength(0);
   });
+});
+
+describe('melee targeting and knockback', () => {
+  const eye = pos(0, 0, 11.62);
+  it.each([B.TALL_GRASS, B.POPPY, B.WEEPING_VINES, B.CRIMSON_FUNGUS, B.WHEAT_CROP])(
+    'sees and hits through non-solid plant %i',
+    (plant) => {
+      const { mgr, spawn, world, blocks } = setup();
+      const origin = pos(0.5, 0.5, 11.25);
+      world.setBlock(0, 11, -1, plant);
+      expect(blocks.isSolid(plant)).toBe(false);
+      expect(raycastVoxel(world, blocks, origin, forward, 4.2).blockId).toBe(plant);
+      for (const type of ['piglin', 'enderman']) {
+        const mob = spawn(type, pos(0.5, -2.5));
+        expect(mgr.combat.findTargetMob(origin, forward, 4.2)?.id).toBe(mob.id);
+        expect(mgr.combat.performMeleeAttack(origin, forward, 'netherite_sword')).toBe(1);
+        expect(mob.hp).toBe(mob.maxHp - 8);
+        mob.alive = false;
+      }
+    }
+  );
+  it.each(['enderman', 'piglin', 'zombie', 'skeleton'])('covers the shoulder and head of a %s', (type) => {
+    const { mgr, spawn } = setup();
+    const mob = spawn(type, pos(0.43, -4.15));
+    for (const height of [mob.height * 0.65, mob.height - 0.1]) {
+      const dir = { x: 0, y: height - 1.62, z: -4.15 };
+      expect(mgr.combat.findTargetMob(eye, dir, 4.2)?.id).toBe(mob.id);
+    }
+  });
+  it('prioritizes the rendered target for a single hit and interaction, even over an eye hit', () => {
+    const { mgr, spawn, bus } = setup();
+    const other = spawn('zombie');
+    const villager = spawn('villager', pos(1.25, -3));
+    const cameraRay = { origin: pos(1.25, 3, 11.62), dir: forward };
+    const trade = vi.fn();
+    bus.on('villager:open_trade', trade);
+    expect(mgr.combat.findTargetMob(eye, forward, 4.2, cameraRay)?.id).toBe(villager.id);
+    expect(mgr.combat.tryInteractMob(eye, forward, null, () => false, { cameraRay })).toBe(true);
+    expect(trade).toHaveBeenCalledWith(expect.objectContaining({ entityId: villager.id }));
+    expect(mgr.combat.performMeleeAttack(eye, forward, null, { cameraRay })).toBe(1);
+    expect(villager.hp).toBe(villager.maxHp - 1);
+    expect(other.hp).toBe(other.maxHp);
+  });
+  it('honors a validated primary even when both rays have moved to another mob', () => {
+    const { mgr, spawn } = setup();
+    const target = spawn('piglin', pos(3, 0));
+    const other = spawn('zombie');
+    const hits = mgr.combat.performMeleeAttack(eye, forward, null, {
+      primaryTarget: target,
+      cameraRay: { origin: pos(0, 3, 11.62), dir: forward }
+    });
+    expect(hits).toBe(1);
+    expect(target.hp).toBe(target.maxHp - 1);
+    expect(other.hp).toBe(other.maxHp);
+  });
+  it('rechecks walls, reach and life for camera and supplied targets', () => {
+    const { mgr, spawn, world } = setup();
+    const m = spawn('villager', pos(1.5, -2));
+    const cameraRay = { origin: pos(1.5, 2, 11.62), dir: forward };
+    const attack = () =>
+      mgr.combat.performMeleeAttack(eye, forward, 'netherite_sword', { primaryTarget: m, cameraRay });
+    const interact = () =>
+      mgr.combat.tryInteractMob(eye, forward, null, () => true, { targetMob: m, cameraRay });
+    expect(mgr.combat.findTargetMob(eye, forward, 4.2, cameraRay)?.id).toBe(m.id);
+    world.setBlock(0, 11, -1, B.STONE);
+    expect(mgr.combat.findTargetMob(eye, forward, 4.2, cameraRay)).toBeUndefined();
+    expect(attack()).toBe(0);
+    expect(interact()).toBe(false);
+    world.setBlock(0, 11, -1, B.AIR);
+    world.setBlock(1, 11, 0, B.STONE);
+    expect(mgr.combat.findTargetMob(eye, forward, 4.2, cameraRay)).toBeUndefined();
+    world.setBlock(1, 11, 0, B.AIR);
+    m.z = 3;
+    expect(mgr.combat.findTargetMob(eye, forward, 4.2, cameraRay)).toBeUndefined();
+    m.z = -5;
+    expect(attack()).toBe(0);
+    expect(interact()).toBe(false);
+    m.z = -2;
+    m.alive = false;
+    expect(attack()).toBe(0);
+    expect(interact()).toBe(false);
+  });
+  it('sweeps a close crowd across a steep pitch but skips rear and overhead mobs', () => {
+    const { mgr, spawn } = setup();
+    const near = spawn('zombie', pos(0.3, 0));
+    const side = spawn('skeleton', pos(-1.9, -0.4));
+    const front = spawn('piglin', pos(1.9, -1.2));
+    const rear = spawn('creeper', pos(0, 1.5));
+    const high = spawn('piglin', pos(1, 0, 13));
+    const down = { x: 0, y: -6, z: -1 };
+    expect(mgr.combat.findPointBlankMob(eye, down)?.id).toBe(near.id);
+    expect(mgr.combat.performMeleeAttack(eye, down, 'netherite_sword')).toBe(3);
+    for (const mob of [near, side, front]) expect(mob.hp).toBe(mob.maxHp - 8);
+    for (const mob of [rear, high]) expect(mob.hp).toBe(mob.maxHp);
+  });
+  it.each(['player', 'arrow'] as const)(
+    'preserves %s knockback during chase and then resumes pursuit',
+    (source) => {
+      const { mgr, spawn, tick, player } = setup();
+      const target = spawn('zombie', pos(0, -1));
+      mgr.damageMob(target, 1, source);
+      expect(target.vy).toBeGreaterThan(0);
+      tick(0.1);
+      expect(target.z).toBeLessThan(-1.5);
+      expect(target.y).toBeGreaterThan(10);
+      tick(0.1);
+      expect(target.z).toBeLessThan(-2);
+      expect(player.hp).toBe(20);
+      tick(0.08);
+      expect(target.vz).toBeGreaterThan(0);
+    }
+  );
+  it('keeps flying and anchored entities free of impulse and ignores environmental hits', () => {
+    const { mgr, spawn } = setup('end');
+    const dragon = spawn('ender_dragon');
+    const crystal = spawn('end_crystal');
+    const zombie = spawn('zombie');
+    mgr.damageMob(dragon, 1);
+    mgr.damageMob(crystal, 0.5, 'arrow');
+    mgr.damageMob(zombie, 1, 'fire');
+    for (const mob of [dragon, crystal, zombie]) {
+      expect(mob.hp).toBeLessThan(mob.maxHp);
+      expect([mob.vx, mob.vy, mob.vz]).toEqual([0, 0, 0]);
+    }
+  });
+});
+
+describe('directional melee and Enderman recovery', () => {
+  const eye = pos(0, 0, 11.62);
+  const cameraRay = { origin: pos(0, 3.4, 11.62), dir: forward };
+  it.each([0.15, 1, 2.5])('ignores a villager %s m behind the player on both rays and in sweeps', (z) => {
+    const { mgr, spawn } = setup();
+    const rear = spawn('villager', pos(0, z));
+    const front = spawn('enderman');
+    const combat = mgr.combat;
+    expect(combat.findTargetMob(eye, forward, 4.2, cameraRay)?.id).toBe(front.id);
+    expect(combat.tryInteractMob(eye, forward, null, () => true, { cameraRay, targetMob: rear })).toBe(false);
+    expect(
+      combat.performMeleeAttack(eye, forward, 'netherite_sword', { cameraRay, primaryTarget: rear })
+    ).toBe(1);
+    expect(front.hp).toBe(32);
+    expect(rear.hp).toBe(rear.maxHp);
+    front.alive = false;
+    expect(combat.findPointBlankMob(eye, forward)).toBeUndefined();
+    expect(combat.performMeleeAttack(eye, forward, 'netherite_sword', { cameraRay })).toBe(0);
+  });
+  it('keeps a direct eye hit ahead of a padded camera hit', () => {
+    const { mgr, spawn } = setup();
+    const target = spawn('enderman');
+    spawn('enderman', pos(1.45, -1));
+    const camera = { origin: pos(1, 3, 11.62), dir: forward };
+    expect(mgr.combat.findTargetMob(eye, forward, 4.2, camera)?.id).toBe(target.id);
+  });
+  it('does not silently assist an empty pickaxe swing next to an animal', () => {
+    const { mgr, spawn } = setup();
+    const sheep = spawn('sheep', pos(1, -0.6));
+    expect(mgr.combat.performMeleeAttack(eye, forward, 'netherite_pickaxe')).toBe(0);
+    expect(sheep.hp).toBe(sheep.maxHp);
+    expect(mgr.combat.performMeleeAttack(eye, forward, 'netherite_sword')).toBe(1);
+  });
+  it('stops an Enderman impulse at a void edge and keeps it on the island', () => {
+    const { mgr, spawn, tick, world } = setup('end');
+    for (let z = -5; z <= -2; z++) for (let y = -14; y < 10; y++) world.setBlock(0, y, z, B.AIR);
+    const m = spawn('enderman', pos(0.5, -0.9));
+    mgr.damageMob(m, 8);
+    for (let i = 0; i < 40; i++) {
+      tick(0.05);
+      expect(m.alive).toBe(true);
+      expect(m.z).toBeGreaterThanOrEqual(-1);
+      expect(m.y).toBeGreaterThanOrEqual(10);
+    }
+  });
+  it('restarts delayed teleport on a second hit and never teleports after death', () => {
+    const { mgr, spawn, tick, bus } = setup('end');
+    const sounds: string[] = [];
+    bus.on('sound:play', ({ kind }) => sounds.push(kind));
+    const teleports = () => sounds.filter((k) => k === 'enderman_teleport').length;
+    const m = spawn('enderman', pos(0, -9));
+    mgr.damageMob(m, 8);
+    tick(0.3);
+    mgr.damageMob(m, 8);
+    tick(0.4);
+    expect(teleports()).toBe(0);
+    tick(0.24);
+    expect(teleports()).toBe(1);
+    mgr.damageMob(m, 8);
+    tick(0.1);
+    mgr.damageMob(m, 100);
+    expect(m.hp).toBe(0);
+    tick(4);
+    expect(teleports()).toBe(1);
+  });
+});
+
+it('uses the same plant collision for a fast arrow and its target in a single physics step', () => {
+  const { mgr, spawn, world, tick } = setup('nether');
+  world.setBlock(0, 11, -1, B.WEEPING_VINES);
+  const piglin = spawn('piglin', pos(0.5, -0.95));
+  mgr.combat.fireArrow(pos(0.5, 0.3, 11.25), forward, 5);
+  tick(1 / 30);
+  expect(piglin.hp).toBe(piglin.maxHp);
+});
+
+it('drops follow-up targeting on a turn, obstruction, death or expiry', () => {
+  const { mgr, spawn, world, tick } = setup('end');
+  const eye = pos(0, 0, 11.62);
+  const m = spawn('enderman', pos(0, -1.4));
+  expect(mgr.combat.performMeleeAttack(eye, forward, 'netherite_sword')).toBe(1);
+  tick(0.2);
+  expect(mgr.combat.findFollowUp(eye, forward)?.id).toBe(m.id);
+  expect(mgr.combat.findFollowUp(eye, { x: 0, y: 0, z: 1 })).toBeUndefined();
+  world.setBlock(0, 11, -1, B.END_STONE);
+  expect(mgr.combat.findFollowUp(eye, forward)).toBeUndefined();
+  world.setBlock(0, 11, -1, B.AIR);
+  tick(0.41);
+  expect(mgr.combat.findFollowUp(eye, forward)).toBeUndefined();
+  mgr.combat.performMeleeAttack(eye, forward, 'netherite_sword');
+  mgr.damageMob(m, 100);
+  expect(mgr.combat.findFollowUp(eye, forward)).toBeUndefined();
 });

@@ -27,71 +27,209 @@ function spheres(m: MobEntity): HitSphere[] {
     radius: r
   }));
 }
-function entry(ray: THREE.Ray, s: HitSphere) {
+function entry(ray: THREE.Ray, s: HitSphere, radius = s.radius) {
   const center = vector(s);
-  if (ray.origin.distanceToSquared(center) <= s.radius ** 2) return 0;
-  const hit = ray.intersectSphere(new THREE.Sphere(center, s.radius), new THREE.Vector3());
+  if (ray.origin.distanceToSquared(center) <= radius ** 2) return 0;
+  const hit = ray.intersectSphere(new THREE.Sphere(center, radius), new THREE.Vector3());
   return hit ? hit.distanceTo(ray.origin) : Infinity;
 }
-function trace(ctx: MobUpdateContext, ray: THREE.Ray, reach: number) {
-  let nearest: MobEntity | undefined;
-  let limit = raycastVoxel(ctx.world, ctx.blocks, ray.origin, ray.direction, reach).distance;
-  for (const m of ctx.getMobsInRadius(ray.origin, reach + 10)) {
+
+export const MELEE_REACH = 4.2;
+const MELEE_PAD = 0.22;
+type CameraRay = { origin: Vec3; dir: Vec3 };
+
+// Use the player's horizontal heading even when the shoulder camera looks down or back.
+function behind(eye: Vec3, dir: Vec3, point: Vec3) {
+  return (point.x - eye.x) * dir.x + (point.z - eye.z) * dir.z < -1e-8;
+}
+
+function reachable(ctx: MobUpdateContext, eye: Vec3, dir: Vec3, m: MobEntity, reach: number) {
+  if (!m.alive || m.hp <= 0 || m.dimension !== ctx.world.dimension) return false;
+  // Dragon parts can be within reach even when the body is several blocks away.
+  if (m.hitSpheres)
+    return m
+      .hitSpheres()
+      .some((s) => !behind(eye, dir, s) && distance(eye, s) <= reach + s.radius && visible(ctx, eye, s));
+  if (behind(eye, dir, m)) return false;
+  const y = THREE.MathUtils.clamp(eye.y, m.y + 0.05, m.y + m.height - 0.05);
+  const body = { x: m.x, y, z: m.z };
+  return distance(eye, body) <= reach + m.radius && visible(ctx, eye, body);
+}
+
+function trace(
+  ctx: MobUpdateContext,
+  ray: THREE.Ray,
+  reach: number,
+  melee?: { eye: Vec3; dir: Vec3; pad: number; camera: boolean }
+) {
+  if (!ray.direction.lengthSq()) return;
+  const range = reach + (melee ? distance(melee.eye, ray.origin) : 0);
+  const wall = raycastVoxel(ctx.world, ctx.blocks, ray.origin, ray.direction, range, { solidOnly: !!melee });
+  let best: { mob: MobEntity; distance: number; padded: boolean } | undefined;
+  for (const m of ctx.getMobsInRadius(ray.origin, range + 10)) {
+    let exact = Infinity,
+      padded = Infinity;
     for (const s of spheres(m)) {
-      const t = entry(ray, s);
-      if (t < limit) {
-        limit = t;
-        nearest = m;
+      if (melee && behind(melee.eye, melee.dir, s)) continue;
+      exact = Math.min(exact, entry(ray, s));
+      if (melee?.pad && !m.hitSpheres) {
+        const radius = Math.max(0.5, s.radius + melee.pad);
+        padded = Math.min(padded, entry(ray, s, radius));
       }
     }
+    // A glancing assist must never steal a direct hit on another mob.
+    const assisted = exact > range || (wall.hit && exact >= wall.distance);
+    const t = assisted ? padded : exact;
+    if (t > range || (wall.hit && t >= wall.distance) || (melee?.camera && t <= 0)) continue;
+    if (assisted && best && !best.padded) continue;
+    if (best?.padded === assisted && best.distance <= t) continue;
+    if (melee && !reachable(ctx, melee.eye, melee.dir, m, reach)) continue;
+    best = { mob: m, distance: t, padded: assisted };
   }
-  return nearest;
+  return best;
 }
+
+function bearing(origin: Vec3, dir: Vec3, m: Vec3) {
+  const dx = m.x - origin.x,
+    dz = m.z - origin.z;
+  const len = Math.hypot(dx, dz);
+  const horizontal = Math.hypot(dir.x, dir.z);
+  const dot = len && horizontal ? (dx * dir.x + dz * dir.z) / (len * horizontal) : 0;
+  return { len, dot };
+}
+
+function pointBlank(origin: Vec3, m: MobEntity, len: number, dot: number) {
+  return (
+    len <= 2.3 &&
+    (dot >= 0.15 || (len <= 1.35 && dot >= -1e-8)) &&
+    origin.y >= m.y - 0.5 &&
+    origin.y <= m.y + m.height + 0.5
+  );
+}
+
+function inSwordSweep(ctx: MobUpdateContext, origin: Vec3, dir: Vec3, m: MobEntity) {
+  // Preserve per-part reach and visibility for the dragon and crystals.
+  if (m.hitSpheres) {
+    return m.hitSpheres().some((s) => {
+      const v = vector(s).sub(origin),
+        len = v.length();
+      return (
+        !behind(origin, dir, s) &&
+        len <= MELEE_REACH + s.radius &&
+        v.normalize().dot(dir) >= 0.5 &&
+        Math.abs(v.y - dir.y) * len <= s.radius + 0.6 &&
+        visible(ctx, origin, s)
+      );
+    });
+  }
+  const { len, dot } = bearing(origin, dir, m);
+  const y = origin.y + (len * dir.y) / Math.max(0.001, Math.hypot(dir.x, dir.z));
+  const inArc = dot >= (len < 2.2 ? 0.15 : 0.5) && y >= m.y - 0.6 && y <= m.y + m.height + 0.6;
+  return (inArc || pointBlank(origin, m, len, dot)) && reachable(ctx, origin, dir, m, MELEE_REACH);
+}
+
 export class CombatSystem {
+  private lastSweep?: { time: number; targets: Set<MobEntity> };
   private shots = new Set<Projectile>();
   private clouds = new Set<Cloud>();
   constructor(
     private context: () => MobUpdateContext,
     private scene?: THREE.Object3D
   ) {}
-  performMeleeAttack(origin: Vec3, dir: Vec3, heldItemId: ItemId | null = this.context().heldItemId) {
+  targetRays(origin: Vec3, dir: Vec3, reach: number, cameraRay?: CameraRay, allowPadding = true) {
+    const ctx = this.context();
+    const pad = allowPadding ? MELEE_PAD : 0;
+    const eye = trace(ctx, new THREE.Ray(vector(origin), vector(dir).normalize()), reach, {
+      eye: origin,
+      dir,
+      pad,
+      camera: false
+    });
+    const camera =
+      cameraRay &&
+      trace(ctx, new THREE.Ray(vector(cameraRay.origin), vector(cameraRay.dir).normalize()), reach, {
+        eye: origin,
+        dir,
+        pad,
+        camera: true
+      });
+    // Camera-only hits must not drive the next frame's shoulder convergence.
+    const target = camera && (!camera.padded || !eye || eye.padded) ? camera : eye;
+    return { mob: target?.mob, eyeDistance: eye?.distance };
+  }
+  findTargetMob(origin: Vec3, dir: Vec3, reach: number, cameraRay?: CameraRay) {
+    return this.targetRays(origin, dir, reach, cameraRay).mob;
+  }
+  private resolveTarget(origin: Vec3, dir: Vec3, reach: number, target?: MobEntity, cameraRay?: CameraRay) {
+    if (target && reachable(this.context(), origin, dir, target, reach)) return target;
+    return this.findTargetMob(origin, dir, reach, cameraRay);
+  }
+  findPointBlankMob(origin: Vec3, dir: Vec3, maxDistance = 2.3) {
+    const ctx = this.context();
+    let nearest: MobEntity | undefined;
+    for (const m of ctx.getMobsInRadius(origin, MELEE_REACH)) {
+      const { len, dot } = bearing(origin, dir, m);
+      if (
+        len > maxDistance ||
+        !pointBlank(origin, m, len, dot) ||
+        !reachable(ctx, origin, dir, m, MELEE_REACH)
+      )
+        continue;
+      maxDistance = len;
+      nearest = m;
+    }
+    return nearest;
+  }
+  // Keep the last victims selectable during recoil, only while a sweep could still hit them.
+  findFollowUp(origin: Vec3, dir: Vec3) {
+    const ctx = this.context();
+    if (!this.lastSweep) return;
+    for (const m of ctx.getMobsInRadius(origin, MELEE_REACH + 10)) {
+      if (this.lastSweep.targets.has(m) && inSwordSweep(ctx, origin, dir, m)) return m;
+    }
+  }
+  performMeleeAttack(
+    origin: Vec3,
+    dir: Vec3,
+    heldItemId: ItemId | null = this.context().heldItemId,
+    options?: { primaryTarget?: MobEntity; cameraRay?: CameraRay }
+  ) {
     const ctx = this.context(),
-      ray = new THREE.Ray(vector(origin), vector(dir).normalize());
-    if (!ray.direction.lengthSq()) return 0;
+      direction = vector(dir).normalize();
+    if (!direction.lengthSq()) return 0;
     const weapon = ctx.items.get(heldItemId ?? '');
     const sword = weapon?.toolKind === 'sword';
     const damage = weapon?.attackDamage ?? 1;
-    const reach = 3.8;
-    const primary = trace(ctx, ray, reach);
+    const primary =
+      this.resolveTarget(origin, dir, MELEE_REACH, options?.primaryTarget, options?.cameraRay) ??
+      (sword ? this.findPointBlankMob(origin, dir) : undefined);
     if (weapon?.toolKind === 'shears' && primary?.type === 'sheep')
-      return this.tryInteractMob(origin, dir, heldItemId, () => false) ? 1 : 0;
+      return this.tryInteractMob(origin, dir, heldItemId, () => false, { targetMob: primary }) ? 1 : 0;
     ctx.eventBus.emit('sound:play', { kind: 'sword_swing' });
     if (sword) ctx.particles.spawnSwordArc(origin, Math.atan2(-dir.x, -dir.z));
     const hits = new Set<MobEntity>();
     if (primary) hits.add(primary);
     if (sword) {
-      for (const m of ctx.getMobsInRadius(origin, reach + 10)) {
+      for (const m of ctx.getMobsInRadius(origin, MELEE_REACH + 10)) {
         if (m === primary) continue;
-        for (const s of spheres(m)) {
-          const v = vector(s).sub(origin),
-            len = v.length();
-          if (len > reach + s.radius || v.normalize().dot(ray.direction) < Math.cos(Math.PI / 3)) continue;
-          if (Math.abs(v.y - ray.direction.y) * len > s.radius + 0.6) continue;
-          if (visible(ctx, origin, s)) {
-            hits.add(m);
-            break;
-          }
-        }
+        if (inSwordSweep(ctx, origin, direction, m)) hits.add(m);
       }
     }
+    if (sword && hits.size) this.lastSweep = { time: ctx.time, targets: hits };
     for (const m of hits) m.onHit({ ...ctx, damage, source: 'player' });
     return hits.size;
   }
-  tryInteractMob(origin: Vec3, dir: Vec3, heldItemId: ItemId | null, consumeItem: ConsumeItem) {
-    const ctx = this.context(),
-      ray = new THREE.Ray(vector(origin), vector(dir).normalize());
-    if (!ray.direction.lengthSq()) return false;
-    return trace(ctx, ray, 4.5)?.onInteract?.({ ...ctx, heldItemId, consumeItem }) ?? false;
+  tryInteractMob(
+    origin: Vec3,
+    dir: Vec3,
+    heldItemId: ItemId | null,
+    consumeItem: ConsumeItem,
+    options?: { targetMob?: MobEntity; cameraRay?: CameraRay }
+  ) {
+    const ctx = this.context();
+    if (!vector(dir).lengthSq()) return false;
+    const target = this.resolveTarget(origin, dir, 4.5, options?.targetMob, options?.cameraRay);
+    return target?.onInteract?.({ ...ctx, heldItemId, consumeItem }) ?? false;
   }
   private launch(
     kind: ProjectileKind,
@@ -147,7 +285,7 @@ export class CombatSystem {
     const len = velocity.length() * dt;
     const hit = raycastVoxel(ctx.world, ctx.blocks, p, ray.direction, len);
     if (source === 'player' && kind === 'arrow') {
-      const m = trace(ctx, ray, len);
+      const m = trace(ctx, ray, len)?.mob;
       if (m) {
         m.onHit({ ...ctx, damage, source: 'arrow' });
         return true;
@@ -206,6 +344,7 @@ export class CombatSystem {
   }
   update(dt: number) {
     const ctx = this.context();
+    if (this.lastSweep && ctx.time - this.lastSweep.time > 0.6) this.lastSweep = undefined;
     for (const shot of this.shots) {
       let remaining = Math.min(dt, shot.life);
       shot.life -= dt;
@@ -234,6 +373,7 @@ export class CombatSystem {
   }
   clearProjectiles() {
     for (const shot of this.shots) disposeObject(shot.mesh);
+    this.lastSweep = undefined;
     this.shots.clear();
     this.clouds.clear();
   }

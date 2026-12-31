@@ -38,9 +38,10 @@ export class Enderman extends BaseMob {
     this.teleportIn = 3;
   }
   protected struck(ctx: MobHitContext) {
-    if (ctx.source === 'player' || ctx.source === 'arrow') {
+    if (this.hp > 0 && (ctx.source === 'player' || ctx.source === 'arrow')) {
       this.aiState = 'angry';
-      if (this.hp > 0) this.teleport(ctx);
+      // Resolve the hit where it landed. Distant targets can teleport again during pursuit.
+      this.teleportIn = 0.4;
     }
   }
   protected think(ctx: MobUpdateContext) {

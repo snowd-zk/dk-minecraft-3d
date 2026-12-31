@@ -23,6 +23,7 @@ import { ChunkManager } from '../world/chunkManager';
 import { registerDefaultDimensions } from '../biomes/dimensions';
 import { registerChorusHarvest } from '../biomes/end/end_outer_islands.biome';
 import { MobRegistry, registerDefaultMobs } from '../entities/mobRegistry';
+import { MELEE_REACH } from '../entities/combatSystem';
 import { MobManager } from '../entities/mobManager';
 import { InventorySystem } from '../systems/inventorySystem';
 import { FarmingAndInteractSystem } from '../systems/farmingAndInteract';
@@ -140,6 +141,7 @@ export class GameApp {
   private hunger = 0;
   private attackDelay = 0;
   private lastAttack = false;
+  private heldAction?: { item: string | null; mode: 'combat' | 'mine' };
   private cameraInsideHead = false;
   private lastView?: PlayerState['cameraMode'];
   private unbreakableDelay = 0;
@@ -540,40 +542,35 @@ export class GameApp {
     if (performance.now() - this.lastSave >= 15000) void this.save();
   }
 
-  aim() {
+  aim(eyeOnly = false) {
     const origin = this.controller.getEyePosition(),
       dir = this.controller.getLookDirection();
     const hit = raycastVoxel(this.world, this.content.blocks, origin, dir, 5.5);
-    const ray = new THREE.Ray(origin, dir);
-    let limit = Math.min(hit.distance, 4.5);
-    let mob: ReturnType<MobManager['spawnMob']> | undefined;
-    for (const m of this.mobs.context().getMobsInRadius(origin, 14.5)) {
-      const n = Math.ceil(m.height / m.radius),
-        r = Math.min(m.radius, m.height / 2);
-      const spheres =
-        m.hitSpheres?.() ??
-        Array.from({ length: n }, (_, i) => ({
-          x: m.x,
-          y: m.y + r + (i * (m.height - 2 * r)) / Math.max(1, n - 1),
-          z: m.z,
-          radius: r
-        }));
-      for (const s of spheres) {
-        const target = new THREE.Sphere(new THREE.Vector3(s.x, s.y, s.z), s.radius);
-        const dist = target.containsPoint(origin)
-          ? 0
-          : (ray.intersectSphere(target, new THREE.Vector3())?.distanceTo(origin) ?? Infinity);
-        if (dist < limit) {
-          limit = dist;
-          mob = m;
-        }
-      }
+    const combat = this.mobs.combat;
+    const item = this.content.items.get(this.held ?? '');
+    const sword = item?.toolKind === 'sword';
+    const mining =
+      hit.hit && (!!item?.placesBlockKey || ['pickaxe', 'axe', 'shovel'].includes(item?.toolKind ?? ''));
+    // A tool aimed at a block only hits a mob physically between the eyes and that block.
+    const camera =
+      !mining && !eyeOnly && !this.preview && this.player.cameraMode !== 'first_person' && this.view?.camera;
+    const cameraRay = camera
+      ? { origin: camera.position.clone(), dir: camera.getWorldDirection(new THREE.Vector3()) }
+      : undefined;
+    const reach = mining ? Math.min(hit.distance, MELEE_REACH) : MELEE_REACH;
+    const { mob: direct, eyeDistance } = combat.targetRays(origin, dir, reach, cameraRay, !mining);
+    let mob = direct;
+    if (!eyeOnly && sword && !mob) {
+      const solid = hit.hit && blocksCamera(this.content.blocks, hit.blockId);
+      mob =
+        combat.findPointBlankMob(origin, dir, solid ? Math.min(2.2, hit.distance) : 2.3) ??
+        combat.findFollowUp(origin, dir);
     }
-    return { origin, dir, hit, mob, limit };
+    const limit = eyeDistance ?? (hit.hit ? hit.distance : 8);
+    return { origin, dir, hit, mob, cameraRay, limit, eyeDistance };
   }
-  hint() {
-    const { hit, mob } = this.aim(),
-      id = this.held;
+  hint({ hit, mob } = this.aim()) {
+    const id = this.held;
     if (mob?.type === 'villager') return '주민 거래';
     if (mob?.type === 'piglin' && mob.aiState === 'neutral' && id === 'gold_ingot') return '피글린 물물교환';
     if (mob?.type === 'lanterntail' && (id === 'gold_nugget' || id === 'gold_ingot'))
@@ -600,14 +597,14 @@ export class GameApp {
     return p.hp < p.maxHp || p.hunger < p.maxHunger;
   }
   use() {
-    const { origin, dir, mob, hit: h } = this.aim();
+    const { origin, dir, mob, cameraRay, hit: h } = this.aim();
     const id = this.held,
       p = this.player,
       w = this.world,
       inv = this.inv,
       combat = this.mobs.combat;
     this.model.swing();
-    if (combat.tryInteractMob(origin, dir, id, this.consume)) {
+    if (mob && combat.tryInteractMob(origin, dir, id, this.consume, { targetMob: mob, cameraRay })) {
       if (mob?.type === 'lanterntail') this.profile.recordLanternCalmed();
       return;
     }
@@ -712,14 +709,26 @@ export class GameApp {
     this.farm.cancelMining();
   }
   private attack(dt: number, aim: ReturnType<GameApp['aim']>, tap: boolean) {
-    const { origin, dir, mob, hit: h } = aim;
+    const { origin, dir, mob, cameraRay, hit: h } = aim;
+    const sword = this.content.items.get(this.held ?? '')?.toolKind === 'sword';
+    // A single press cannot dig through a defeated mob or hit livestock after breaking a block.
+    if (tap || this.heldAction?.item !== this.held) this.heldAction = undefined;
+    if (this.heldAction?.mode === 'combat' && !mob && h.hit) return;
+    if (this.heldAction?.mode === 'mine' && (mob || !h.hit)) {
+      this.cancelAttack();
+      return;
+    }
+    if (!this.heldAction) {
+      if (sword && mob) this.heldAction = { item: this.held, mode: 'combat' };
+      if (!sword && !mob && h.hit) this.heldAction = { item: this.held, mode: 'mine' };
+    }
     if (mob || !h.hit) {
       this.cancelAttack();
       if (this.attackDelay > 0) return;
-      this.attackDelay = 0.32;
+      this.attackDelay = 0.26;
       this.model.swing();
-      this.mobs.combat.performMeleeAttack(origin, dir, this.held);
-      if (this.content.items.get(this.held ?? '')?.toolKind === 'sword') {
+      this.mobs.combat.performMeleeAttack(origin, dir, this.held, { primaryTarget: mob, cameraRay });
+      if (sword) {
         for (let i = 1; i <= 3; i++)
           this.mobs.particles.spawnBlockDebris(origin.clone().addScaledVector(dir, i), '#bcfcff', 3);
       }
@@ -792,6 +801,7 @@ export class GameApp {
     this.unbreakableDelay -= Math.max(0, delta);
     if (attack && !this.lastAttack && p.gameMode === 'creative') this.attackDelay = 0;
     this.lastAttack = attack;
+    if (!attack) this.heldAction = undefined;
     if (p.hp <= 0) this.died = true;
     this.farm.time.update(dt, this.world, p);
     this.farm.update(dt, this.world);
@@ -823,9 +833,10 @@ export class GameApp {
     else this.farm.decayMining(Math.max(0, delta), this.world, aim.hit.x, aim.hit.y, aim.hit.z);
     this.view?.setTarget(aim.mob ? null : aim.hit, this.progress);
     p.level = Math.floor(p.xp / 100);
+    return aim;
   }
-  render(dt: number) {
-    if (!this.view) return;
+  render(dt: number, tickAim?: ReturnType<GameApp['aim']>) {
+    if (!this.view) return tickAim;
     const view = this.view,
       p = this.player;
     this.stream();
@@ -833,19 +844,20 @@ export class GameApp {
     this.model.fpRoot.scale.setScalar(Math.min(1, 0.45 + 0.55 * view.camera.aspect));
     let focus: CameraFocus | undefined;
     if (!this.preview && p.cameraMode === 'third_back') {
-      const { origin, dir, hit, mob, limit } = this.aim();
+      // Never steer the camera using a target found only by its previous frame or by sword assist.
+      const { origin, dir, hit, eyeDistance, limit } = tickAim ?? this.aim(true);
+      const eyeHit = eyeDistance !== undefined;
       // Aim at interactable plants without lifting the arm as we walk through them.
       // An 8 m virtual focus can be behind a wall beyond mining reach.
       // Clip only that fallback ray, without extending interaction distance.
-      const reach = mob
-        ? limit
-        : hit.hit
-          ? hit.distance
+      const reach =
+        eyeHit || hit.hit
+          ? limit
           : raycastVoxel(this.world, this.content.blocks, origin, dir, 8, { solidOnly: true }).distance;
       focus = {
         point: origin.addScaledVector(dir, reach),
-        virtual: !mob && !hit.hit,
-        raiseForCloseTarget: !!mob || (hit.hit && blocksCamera(this.content.blocks, hit.blockId))
+        virtual: !eyeHit && !hit.hit,
+        raiseForCloseTarget: eyeHit || (hit.hit && blocksCamera(this.content.blocks, hit.blockId))
       };
     }
     if (this.lastView !== p.cameraMode) {
@@ -874,7 +886,13 @@ export class GameApp {
       fog.near = Math.min(fog.near, this.distance * 8);
       fog.far = Math.min(fog.far, this.distance * 16 + 9);
     }
+    // The shoulder may move on the very frame a target dies or splits.
+    // Use the new crosshair for the outline and HUD, never to steer the camera.
+    const aim = this.preview ? undefined : p.cameraMode === 'first_person' ? tickAim : this.aim();
+    if (aim && (!tickAim || !!aim.mob !== !!tickAim.mob))
+      view.setTarget(aim.mob ? null : aim.hit, this.progress);
     view.render();
+    return aim;
   }
   dispose() {
     this.offChorus();

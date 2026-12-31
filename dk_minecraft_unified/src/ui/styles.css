@@ -407,6 +407,11 @@ kbd {
 #cross:after {
   inset: 0 9px;
 }
+#cross.combat:before,
+#cross.combat:after {
+  background: #ff673d;
+  box-shadow: 0 0 3px #ffab49;
+}
 #mine-bar {
   top: calc(50% + 15px);
   width: 84px;

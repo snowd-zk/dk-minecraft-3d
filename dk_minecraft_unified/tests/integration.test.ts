@@ -3,7 +3,7 @@ import { SceneManager } from '../src/engine/sceneManager';
 import { raycastVoxel } from '../src/engine/raycaster';
 import { it, expect, afterEach, vi } from 'vitest';
 import { Controls } from '../src/ui/controls';
-import type { Hud } from '../src/ui/hud';
+import { Hud } from '../src/ui/hud';
 import { GameApp, GameContent, overlapsPlayer, type StartOptions } from '../src/game/gameApp';
 import { explorer } from '../src/ui/common';
 import { CORE_BLOCKS as B } from '../src/core/contracts';
@@ -880,5 +880,243 @@ it('keeps a view in a blind alley with only the opposite end open', () => {
       ).toBe(true);
     }
   }
+  view.dispose();
+});
+
+it('hits both close Endermen under the rear shoulder camera without mining the End stone', () => {
+  const { g, view, camera, frame } = cameraRig('end');
+  const p = g.player;
+  Object.assign(p, { cameraMode: 'third_back', x: 0.5, y: 85, z: 0.5, pitch: 0, yaw: 0 });
+  expect(g.held).toBe('netherite_sword');
+  for (let x = -2; x <= 2; x++) for (let z = -3; z <= 0; z++) g.world.setBlock(x, 84, z, B.END_STONE);
+  g.world.setBlock(0, 86, -5, B.END_STONE);
+  frame();
+  // Place the right torso exactly on the rendered center line, clear of the eye ray.
+  const forward = camera.getWorldDirection(new THREE.Vector3());
+  const body = camera.position.clone().addScaledVector(forward, (p.z - 1 - camera.position.z) / forward.z);
+  expect(body.x - p.x).toBeGreaterThan(0.57);
+  expect(body.y - p.y).toBeGreaterThan(1.5);
+  expect(body.y - p.y).toBeLessThan(2.43);
+  const left = g.mobs.spawnMob('enderman', { x: p.x - 0.8, y: p.y, z: p.z - 0.8 }, p.dimension);
+  const right = g.mobs.spawnMob('enderman', { x: body.x, y: p.y, z: body.z }, p.dimension);
+  frame();
+  expect(Math.hypot(right.x - p.x, right.z - p.z)).toBeLessThanOrEqual(1.4);
+  expect(g.aim().hit.blockId).toBe(B.END_STONE);
+  expect(g.aim().mob?.id).toBe(right.id);
+  const mine = vi.spyOn(g.farm, 'updateMining');
+  g.tick(0, {}, true, true);
+  expect(mine).not.toHaveBeenCalled();
+  expect(g.progress).toBe(0);
+  expect(g.world.getBlock(0, 86, -5)).toBe(B.END_STONE);
+  for (const mob of [left, right]) {
+    expect(mob.hp).toBe(32);
+    expect(mob.vz).toBeLessThan(0);
+    expect(mob.vy).toBeGreaterThan(0);
+  }
+  expect(left.vx).toBeLessThan(0);
+  expect(right.vx).toBeGreaterThan(0);
+  g.tick(0.05);
+  expect(right.z).toBeLessThan(body.z);
+  expect(left.z).toBeLessThan(p.z - 0.8);
+  view.dispose();
+});
+
+it('reserves off-axis assist for the sword when a block is targeted', () => {
+  const g = targetBlock(B.AIR);
+  g.player.cameraMode = 'first_person';
+  g.world.setBlock(0, 55, -4, B.STONE);
+  const p = g.player;
+  const m = g.mobs.spawnMob('piglin', { x: p.x + 1.5, y: p.y, z: p.z - 0.5 }, p.dimension);
+  g.inv.hotbar[3] = { itemId: 'netherite_shovel', count: 1 };
+  for (const slot of [1, 2, 3, 7]) {
+    g.inv.selectSlot(slot);
+    expect(g.aim().mob).toBeUndefined();
+    g.tick(0, {}, true, true);
+    expect(g.progress).toBeGreaterThan(0);
+    expect(m.hp).toBe(m.maxHp);
+    g.cancelAttack();
+  }
+  g.inv.selectSlot(0);
+  expect(g.aim().mob?.id).toBe(m.id);
+  for (let i = 0; i < 5; i++) g.tick(0.05);
+  g.tick(0, {}, true, true);
+  expect(m.hp).toBe(8);
+  expect(g.progress).toBe(0);
+});
+
+it.each(['first_person', 'third_back', 'third_front'] as const)(
+  'hits a centered mob at 4.2 m and at contact in %s',
+  (mode) => {
+    const { g, view } = cameraRig();
+    const p = g.player;
+    p.cameraMode = mode;
+    const m = g.mobs.spawnMob('enderman', { x: p.x, y: p.y, z: p.z - 4.2 }, p.dimension);
+    g.render(0.016);
+    expect(g.aim().mob?.id).toBe(m.id);
+    g.tick(0, {}, true, true);
+    expect(m.hp).toBe(32);
+    for (let i = 0; i < 5; i++) g.tick(0.05);
+    m.z = p.z - 0.3;
+    g.render(0.016);
+    expect(g.aim().mob?.id).toBe(m.id);
+    g.tick(0, {}, true, true);
+    expect(m.hp).toBe(32);
+    g.tick(0.011, {}, true, true);
+    expect(m.hp).toBe(24);
+    view.dispose();
+  }
+);
+
+it.each(['villager', 'sheep', 'piglin'])('uses the rear crosshair to interact with a %s', (type) => {
+  const { g, camera, view } = cameraRig();
+  const p = g.player;
+  p.cameraMode = 'third_back';
+  const mob = g.mobs.spawnMob(type, { x: p.x + 1, y: p.y, z: p.z - 2 }, p.dimension);
+  camera.position.set(mob.x, p.y + 2, p.z + 3);
+  camera.lookAt(mob.x, p.y + mob.height * 0.65, mob.z);
+  g.inv.hotbar[0] = { itemId: type === 'sheep' ? 'shears' : 'gold_ingot', count: 1 };
+  expect(g.aim().mob?.id).toBe(mob.id);
+  const trade = vi.fn();
+  g.bus.on('villager:open_trade', trade);
+  g.use();
+  if (type === 'villager') expect(trade).toHaveBeenCalledTimes(1);
+  if (type === 'sheep')
+    expect(g.mobs.drops.listInDimension(p.dimension).some((d) => d.itemId === 'wool_white')).toBe(true);
+  if (type === 'piglin') expect(mob.aiState).toBe('bartering');
+  expect(mob.hp).toBe(mob.maxHp);
+  view.dispose();
+});
+
+it('keeps the shoulder camera and its camera-only target stable for 60 frames', () => {
+  const { g, view, camera, frame } = cameraRig('end');
+  const p = g.player;
+  Object.assign(p, { cameraMode: 'third_back', x: 0.5, y: 85, z: 0.5, pitch: 0, yaw: 0 });
+  g.world.setBlock(0, 86, -5, B.END_STONE);
+  frame();
+  const dir = camera.getWorldDirection(new THREE.Vector3());
+  const body = camera.position.clone().addScaledVector(dir, (p.z - 1 - camera.position.z) / dir.z);
+  const mob = g.mobs.spawnMob('enderman', { x: body.x, y: p.y, z: body.z }, p.dimension);
+  const position = camera.position.clone();
+  for (let i = 0; i < 60; i++) {
+    frame();
+    expect(g.aim(true).mob).toBeUndefined();
+    expect(g.aim().mob?.id).toBe(mob.id);
+    expect(camera.position.distanceTo(position)).toBeLessThan(1e-9);
+    expect(camera.getWorldDirection(new THREE.Vector3()).distanceTo(dir)).toBeLessThan(1e-9);
+  }
+  view.dispose();
+});
+
+it.each([1, 2, 7])('protects block targeting from a shoulder-only villager with slot %i', (slot) => {
+  const { g, view, camera, frame } = cameraRig();
+  const p = g.player;
+  p.cameraMode = 'third_back';
+  g.inv.selectSlot(slot);
+  p.pitch = -0.26;
+  g.world.setBlock(0, 85, -5, B.RED_BRICK);
+  frame();
+  const dir = camera.getWorldDirection(new THREE.Vector3());
+  const body = camera.position.clone().addScaledVector(dir, (p.z - 0.7 - camera.position.z) / dir.z);
+  const m = g.mobs.spawnMob('villager', { x: body.x, y: p.y, z: body.z }, p.dimension);
+  frame();
+  const { origin, dir: look } = g.aim();
+  const cameraRay = { origin: camera.position, dir: camera.getWorldDirection(new THREE.Vector3()) };
+  expect(g.mobs.combat.targetRays(origin, look, 4.2, cameraRay, false).mob?.id).toBe(m.id);
+  expect(g.aim().hit.blockId).toBe(B.RED_BRICK);
+  expect(g.aim().mob?.id).toBeUndefined();
+  const trade = vi.fn();
+  g.bus.on('villager:open_trade', trade);
+  g.use();
+  expect(trade).not.toHaveBeenCalled();
+  g.tick(0, {}, true, true);
+  expect(g.progress).toBeGreaterThan(0);
+  expect(m.hp).toBe(m.maxHp);
+  view.dispose();
+});
+
+it('follows up a sword sweep after knockback and never mines through a held attack', () => {
+  const { g, view, frame } = cameraRig('end');
+  const p = g.player;
+  Object.assign(p, { cameraMode: 'third_back', x: 0.5, y: 85, z: 0.5, pitch: 0, yaw: 0 });
+  for (let x = -5; x <= 5; x++) for (let z = -6; z <= 0; z++) g.world.setBlock(x, 84, z, B.END_STONE);
+  g.world.setBlock(0, 86, -5, B.END_STONE);
+  const mobs = [-0.78, 0.7].map((x) =>
+    g.mobs.spawnMob('enderman', { x: p.x + x, y: p.y, z: p.z - 1 }, p.dimension)
+  );
+  frame();
+  const mine = vi.spyOn(g.farm, 'updateMining');
+  g.tick(0, {}, true, true);
+  for (let i = 0; i < 5; i++) g.tick(0.05);
+  g.tick(0.011, {}, true, true);
+  expect(mobs.map((m) => m.hp)).toEqual([24, 24]);
+  for (let i = 0; i < 60; i++) {
+    g.tick(0.05, {}, true);
+    g.render(0.05);
+  }
+  expect(mobs.every((m) => !m.alive)).toBe(true);
+  expect(mine).not.toHaveBeenCalled();
+  expect(g.world.getBlock(0, 86, -5)).toBe(B.END_STONE);
+  g.tick(0.05);
+  g.tick(0.05, {}, true, true);
+  expect(mine).toHaveBeenCalledOnce();
+  view.dispose();
+});
+
+it('does not turn a held pickaxe into an attack after a block breaks', () => {
+  const g = targetBlock(B.RED_BRICK);
+  const p = g.player;
+  p.cameraMode = 'first_person';
+  g.inv.selectSlot(1);
+  const villager = g.mobs.spawnMob('villager', { x: p.x, y: p.y, z: p.z - 2 }, p.dimension);
+  vi.spyOn(villager, 'update').mockImplementation(() => {});
+  for (let i = 0; i < 30; i++) g.tick(0.05, {}, true, i === 0);
+  expect(g.world.getBlock(0, 55, -1)).toBe(B.AIR);
+  expect(g.aim().mob?.id).toBe(villager.id);
+  expect(villager.hp).toBe(villager.maxHp);
+  g.tick(0.05);
+  g.tick(0.05, {}, true, true);
+  expect(villager.hp).toBeLessThan(villager.maxHp);
+});
+
+it('refreshes combat HP and clears the HUD on the hit frame without a second trace', () => {
+  const g = boot('end');
+  const p = g.player;
+  Object.assign(p, { x: 0.5, y: 85, z: 0.5, pitch: 0, yaw: 0, cameraMode: 'first_person' });
+  const m = g.mobs.spawnMob('enderman', { x: p.x, y: p.y, z: p.z - 1 }, p.dimension);
+  const hint = { hidden: true, textContent: '' };
+  const toggle = vi.fn();
+  vi.stubGlobal('document', {
+    getElementById: (id: string) => (id === 'cross' ? { classList: { toggle } } : hint)
+  });
+  const hud = new Hud({ querySelector: () => ({}) } as unknown as HTMLElement);
+  const trace = vi.spyOn(g, 'aim');
+  hud.updateAim(g, false, g.tick(0, {}, true, true));
+  expect(trace).toHaveBeenCalledOnce();
+  expect(hint).toEqual({ hidden: false, textContent: '엔더맨 32/40' });
+  expect(toggle).toHaveBeenLastCalledWith('combat', true);
+  m.hp = 8;
+  for (let i = 0; i < 6; i++) g.tick(0.05);
+  hud.updateAim(g, true, g.tick(0, {}, true, true));
+  expect(m.alive).toBe(false);
+  expect(hint.hidden).toBe(true);
+  expect(toggle).toHaveBeenLastCalledWith('combat', false);
+});
+
+it('reports the new shoulder crosshair to the HUD after the camera moves', () => {
+  const { g, view, camera, frame } = cameraRig('end');
+  const p = g.player;
+  Object.assign(p, { cameraMode: 'third_back', x: 0.5, y: 85, z: 0.5, pitch: 0, yaw: 0 });
+  g.world.setBlock(0, 86, -5, B.END_STONE);
+  frame();
+  const dir = camera.getWorldDirection(new THREE.Vector3());
+  const body = camera.position.clone().addScaledVector(dir, (p.z - 1 - camera.position.z) / dir.z);
+  const m = g.mobs.spawnMob('enderman', { x: body.x, y: p.y, z: body.z }, p.dimension);
+  g.inv.hotbar[0] = { itemId: 'shears', count: 1 };
+  camera.lookAt(p.x - 4, p.y, p.z);
+  const before = g.tick(0);
+  expect(before?.mob).toBeUndefined();
+  const rendered = g.render(1 / 60, before);
+  expect(rendered?.mob?.id).toBe(m.id);
+  expect(rendered?.mob?.id).toBe(g.aim().mob?.id);
   view.dispose();
 });

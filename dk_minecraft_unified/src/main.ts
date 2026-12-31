@@ -152,13 +152,14 @@ class Client {
         this.stamp = now;
         this.frames = 0;
       }
+      let tickAim: ReturnType<GameApp['tick']>;
       if (this.playing) {
         if (!this.paused) {
           const { input, attack, attackTap } = this.controls.sample();
-          this.game.tick(elapsed, input, attack, attackTap);
+          tickAim = this.game.tick(elapsed, input, attack, attackTap);
           this.hud.updateMining(this.game.progress);
           if (now > this.hudTime) {
-            this.hud.update(this.game, this.fps, this.touch);
+            this.hud.update(this.game, this.fps);
             this.hudTime = now + 75;
           }
         } else if (this.modals.current?.modal === 'furnace') {
@@ -167,7 +168,10 @@ class Client {
         }
         this.game.autoSave();
       }
-      if (!this.paused || this.game.busy) this.game.render(dt);
+      if (!this.paused || this.game.busy) {
+        const aim = this.game.render(dt, tickAim);
+        if (this.playing && !this.paused) this.hud.updateAim(this.game, this.touch, aim);
+      }
     }
     requestAnimationFrame(this.frame);
   };
@@ -189,7 +193,15 @@ class Client {
     return {
       aim: () => {
         const { hit, mob } = g().aim();
-        return { hit, mob: mob?.type ?? null, progress: g().progress };
+        return {
+          hit,
+          hitBlock: hit.hit ? hit.blockId : null,
+          mob: mob?.type ?? null,
+          mobType: mob?.type ?? null,
+          mobId: mob?.id ?? null,
+          mobHp: mob?.hp ?? null,
+          progress: g().progress
+        };
       },
       get progress() {
         return g().progress;

@@ -61,7 +61,7 @@ export function angerSign(parent: THREE.Object3D, h: number) {
   return g;
 }
 export function visible(ctx: MobUpdateContext, a: Vec3, b: Vec3) {
-  return !raycastVoxel(ctx.world, ctx.blocks, a, vector(b).sub(a), distance(a, b)).hit;
+  return !raycastVoxel(ctx.world, ctx.blocks, a, vector(b).sub(a), distance(a, b), { solidOnly: true }).hit;
 }
 // Search around the impact height. A surface query alone would land on cave roofs.
 export function safeLanding(ctx: MobUpdateContext, p: Vec3, height = 2, radius = 2, depth = 5): Vec3 | null {
@@ -112,6 +112,7 @@ export abstract class BaseMob implements MobEntity {
   protected legs: THREE.Group[] = [];
   protected stride = 0;
   protected floating = false;
+  private knockbackTimer = 0;
   private turnIn = 0;
   private flash = new Map<THREE.MeshLambertMaterial, number>();
   readonly home: Vec3;
@@ -154,6 +155,16 @@ export abstract class BaseMob implements MobEntity {
     });
     this.struck(ctx);
     this.alive = this.hp > 0;
+    if (this.alive && !this.floating && (ctx.source === 'player' || ctx.source === 'arrow')) {
+      const dx = this.x - ctx.player.x,
+        dz = this.z - ctx.player.z,
+        len = Math.hypot(dx, dz);
+      this.vx = 6 * (len ? dx / len : -Math.sin(ctx.player.yaw));
+      this.vz = 6 * (len ? dz / len : -Math.cos(ctx.player.yaw));
+      this.vy = Math.max(this.vy, 2.4);
+      this.grounded = false;
+      this.knockbackTimer = 0.22;
+    }
     ctx.particles.spawnHitSparks(above(this, this.height * 0.5));
     ctx.eventBus.emit('sound:play', { kind: 'hit' });
     ctx.eventBus.emit('mob:damaged', { mobType: this.type, amount: ctx.damage, remainingHp: this.hp });
@@ -211,14 +222,17 @@ export abstract class BaseMob implements MobEntity {
     };
     const steps = Math.max(1, Math.ceil(ctx.dt * 45)),
       dt = ctx.dt / steps;
+    // Endermen cannot teleport to safety until their knockback has finished.
+    const guardEdge = this.type === 'enderman' && this.knockbackTimer > 0;
     for (let i = 0; i < steps; i++) {
       const x = this.x + this.vx * dt,
         z = this.z + this.vz * dt;
       if (clear(x, this.y, z)) {
         if (
-          !this.grounded ||
+          (!this.grounded && !guardEdge) ||
           solid(x, this.y - 0.1, z) ||
           solid(x, this.y - 1.1, z) ||
+          (guardEdge && solid(x, Math.floor(this.y) - 2, z)) ||
           this.type === 'magma_cube'
         ) {
           this.x = x;
@@ -261,8 +275,21 @@ export abstract class BaseMob implements MobEntity {
       this.flash.forEach((color, m) => m.emissive.setHex(color));
       this.flash.clear();
     }
-    this.think(ctx);
-    if (!this.floating && this.alive) this.physics(ctx);
+    // Let collision physics resolve the impulse before AI can steer or attack again.
+    if (this.knockbackTimer > 0) {
+      const dt = Math.min(ctx.dt, this.knockbackTimer);
+      this.physics({ ...ctx, dt });
+      this.knockbackTimer -= dt;
+      if (!this.knockbackTimer) {
+        this.vx = this.vz = 0;
+        this.turnIn = 0;
+      }
+      ctx = { ...ctx, dt: ctx.dt - dt };
+    }
+    if (this.alive && !this.knockbackTimer) {
+      this.think(ctx);
+      if (!this.floating && this.alive) this.physics(ctx);
+    }
     const speed = Math.hypot(this.vx, this.vz);
     this.stride += ctx.dt * speed * 4;
     this.legs.forEach(
