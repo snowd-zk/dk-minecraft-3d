@@ -100,6 +100,7 @@ export class SceneManager {
     fpLight.position.set(-3, 6, 3);
     this.fpScene.add(new THREE.AmbientLight(0xffffff, 1.3), fpLight);
     this.sky.renderOrder = -10;
+    this.cracks.renderOrder = 2;
     this.outline.visible = this.cracks.visible = false;
     this.scene.add(
       this.sky,
@@ -148,8 +149,10 @@ export class SceneManager {
     this.cracks.position.copy(this.outline.position);
     if (this.cracks.visible) {
       const map = this.atlas.getCrackTextures()[Math.min(9, Math.floor(progress * 10))];
-      if (!this.cracks.material.map) this.cracks.material.needsUpdate = true;
-      this.cracks.material.map = map;
+      if (this.cracks.material.map !== map) {
+        this.cracks.material.map = map;
+        this.cracks.material.needsUpdate = true;
+      }
     }
   }
   // dayClock is a fraction of the day. Sunrise is 0 and noon is 0.25.

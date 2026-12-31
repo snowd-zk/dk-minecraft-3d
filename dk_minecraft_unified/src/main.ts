@@ -140,7 +140,8 @@ class Client {
     this.audio.setVolume(v);
   }
   private frame = (now: number) => {
-    const dt = this.last ? Math.min(0.05, Math.max(0, (now - this.last) * 0.001)) : 1 / 60;
+    const elapsed = this.last ? Math.max(0, (now - this.last) * 0.001) : 1 / 60;
+    const dt = Math.min(0.05, elapsed);
     this.last = now;
     if (!document.hidden) {
       if (!this.fps) this.fps = Math.round(1 / Math.max(dt, 0.001));
@@ -152,8 +153,9 @@ class Client {
       }
       if (this.playing) {
         if (!this.paused) {
-          const { input, attack } = this.controls.sample();
-          this.game.tick(dt, input, attack);
+          const { input, attack, attackTap } = this.controls.sample();
+          this.game.tick(elapsed, input, attack, attackTap);
+          this.hud.updateMining(this.game.progress);
           if (now > this.hudTime) {
             this.hud.update(this.game, this.fps, this.touch);
             this.hudTime = now + 75;
@@ -184,6 +186,13 @@ class Client {
           visible: mesh?.visible
         }));
     return {
+      aim: () => {
+        const { hit, mob } = g().aim();
+        return { hit, mob: mob?.type ?? null, progress: g().progress };
+      },
+      get progress() {
+        return g().progress;
+      },
       state: () => ({
         playing: this.playing,
         modal: this.modals.current?.modal,
@@ -192,6 +201,7 @@ class Client {
         dimension: g().world.dimension,
         boss: g().boss && { ...g().boss },
         held: g().held,
+        progress: g().progress,
         slotId: g().slotId,
         hotbar: structuredClone(g().inv.hotbar),
         bag: structuredClone(g().inv.bag),

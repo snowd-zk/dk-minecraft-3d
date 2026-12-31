@@ -4,6 +4,7 @@ import { createEventBus } from '../src/core/eventBus';
 import { BlockRegistry, ItemRegistry } from '../src/core/registries';
 import { BiomeRegistry } from '../src/world/biomeRegistry';
 import { ChunkManager } from '../src/world/chunkManager';
+import { TextureAtlasBuilder } from '../src/textures/atlasBuilder';
 import { InventorySystem } from '../src/systems/inventorySystem';
 import { CraftingSystem, RECIPES } from '../src/systems/craftingSystem';
 import { SmeltingSystem, SMELT_RECIPES } from '../src/systems/smeltingSystem';
@@ -277,6 +278,62 @@ describe('furnaces', () => {
     expect(f.output).toBeNull();
     expect(f.fuel?.itemId).toBe('bucket');
     expect(f.cookProgress).toBe(4);
+  });
+});
+describe('mining', () => {
+  it.each([
+    [B.GRASS, 'netherite_shovel', 'dirt'],
+    [B.OAK_LOG, 'netherite_axe', 'oak_log'],
+    [B.STONE, 'netherite_pickaxe', 'cobblestone'],
+    [B.RED_BRICK, 'netherite_pickaxe', 'red_brick'],
+    [B.COAL_ORE, 'netherite_pickaxe', 'coal']
+  ] as const)('holds on block %i with %s until it drops %s', (id, tool, drop) => {
+    const { bus, game, w, p, inv } = make();
+    const drops = vi.fn();
+    bus.on('item:spawn_drop', drops);
+    inv.addItem(tool);
+    w.setBlock(2, 80, 4, id);
+    expect(game.updateMining(0.05, w, p, inv, 2, 80, 4)).toBeGreaterThan(0);
+    expect(w.getBlock(2, 80, 4)).toBe(id);
+    for (let i = 1; i < 8 && w.getBlock(2, 80, 4); i++)
+      game.updateMining(0.05, w, p, inv, 2, 80, 4);
+    expect(w.getBlock(2, 80, 4)).toBe(B.AIR);
+    expect(game.miningProgress).toBe(0);
+    expect(drops).toHaveBeenCalledOnce();
+    expect(drops).toHaveBeenCalledWith(expect.objectContaining({ itemId: drop, count: 1 }));
+  });
+  it('accelerates high-tier off-tools without trivializing obsidian or rare ore drops', () => {
+    const { game, w, inv, p, bus } = make();
+    const drops = vi.fn();
+    bus.on('item:spawn_drop', drops);
+    for (const [tool, speed] of [['iron_axe', 1.6], ['diamond_shovel', 1.9], ['netherite_sword', 2.2]] as const)
+      expect(game.computeMineDuration(B.RED_BRICK, tool, 'survival')).toBeCloseTo(4 / speed);
+    inv.addItem('netherite_sword');
+    w.setBlock(2, 80, 4, B.OBSIDIAN);
+    for (let i = 0; i < 4; i++) game.updateMining(0.05, w, p, inv, 2, 80, 4, { tap: true });
+    expect(game.miningProgress).toBeCloseTo(0.88 / 45);
+    w.setBlock(2, 80, 4, B.DIAMOND_ORE);
+    game.decayMining(0.01, w, 2, 80, 4);
+    expect(game.miningProgress).toBe(0);
+    game.breakBlock(w, p, inv, 2, 80, 4);
+    expect(drops).not.toHaveBeenCalled();
+  });
+  it('finishes an edited mesh first even if streaming touches another chunk and lighting exceeds budget', () => {
+    const { blocks, w } = make();
+    const atlas = new TextureAtlasBuilder();
+    const world = new ChunkManager({ blocks, biomes: w.biomes, atlas });
+    const edited = world.ensureChunk(0, 0);
+    const other = world.ensureChunk(1, 0);
+    for (const id of [B.RED_BRICK, B.AIR]) {
+      world.setBlock(15, 47, 4, id);
+      world.ensureChunk(1, 0);
+      expect(world.updateMeshes(0)).toBe(0);
+      expect(world.updateMeshes(Number.MIN_VALUE)).toBe(1);
+      expect(edited.dirty).toBe(false);
+      expect(other.dirty).toBe(true);
+    }
+    world.dispose();
+    atlas.dispose();
   });
 });
 describe('world interactions', () => {
@@ -754,4 +811,25 @@ describe('reload and integration boundaries', () => {
       elytra_flight: true
     });
   });
+});
+
+it('rebuilds a broken seam before secondary edits even with a tiny frame budget', () => {
+  const { blocks, w } = make();
+  const atlas = new TextureAtlasBuilder();
+  const world = new ChunkManager({ blocks, biomes: w.biomes, atlas });
+  const mined = world.ensureChunk(0, 0);
+  const exposed = world.ensureChunk(1, 0);
+  const canopy = world.ensureChunk(0, 1);
+  world.setBlock(16, 80, 15, B.STONE);
+  world.setBlock(15, 80, 15, B.OAK_LOG);
+  world.updateMeshes(Infinity);
+  world.setBlock(15, 80, 15, B.AIR);
+  world.setBlock(15, 81, 16, B.AIR);
+  world.prioritizeBreak(15, 80, 15);
+  expect(world.updateMeshes(Number.MIN_VALUE)).toBe(2);
+  expect(mined.dirty).toBe(false);
+  expect(exposed.dirty).toBe(false);
+  expect(canopy.dirty).toBe(true);
+  world.dispose();
+  atlas.dispose();
 });

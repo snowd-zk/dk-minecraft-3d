@@ -7,6 +7,7 @@ import {
   type EventBus,
   type GameMode,
   type ItemId,
+  type ToolTier,
   type PlayerState,
   type WorldAccess,
   type Vec3
@@ -28,6 +29,9 @@ const directions = [
   [-1, 0]
 ];
 const tiers = { none: 0, wood: 1, gold: 1, stone: 2, iron: 3, diamond: 4, netherite: 5 };
+const offToolSpeed: Partial<Record<ToolTier, number>> = { iron: 1.6, diamond: 1.9, netherite: 2.2 };
+const ordinaryHardness = 9; // Diamond ore and softer. Obsidian and ancient debris stay slow.
+const miningGrace = 0.9;
 const crop = (id: number) => id === B.WHEAT_CROP || id === B.CARROT_CROP;
 const tree = (id: number) => id === B.OAK_LOG || id === B.BIRCH_LOG;
 const leaves = (id: number) => id === B.OAK_LEAVES || id === B.BIRCH_LEAVES;
@@ -74,6 +78,7 @@ export class FarmingAndInteractSystem {
   private elapsed = 0;
   private target = '';
   private progress = 0;
+  private idle = 0;
   constructor(
     private bus: EventBus = createEventBus(),
     options: InteractionOptions = {}
@@ -101,14 +106,33 @@ export class FarmingAndInteractSystem {
     if (!block.id || block.indestructible) return Infinity;
     if (mode === 'creative') return 0;
     const tool = this.items.get(toolId ?? '');
-    return (
-      block.hardness /
-      (tool?.toolKind === block.preferredTool ? Math.min(10, tool?.miningMultiplier ?? 1) : 1)
-    );
+    const bonus = offToolSpeed[tool?.toolTier ?? 'none'] ?? 1;
+    const ordinary = block.hardness <= ordinaryHardness;
+    if (!tool?.toolKind || tool.toolKind !== block.preferredTool) {
+      const seconds = block.hardness / (ordinary ? bonus : 1);
+      // Holding a building block should still clear common terrain in a short hold.
+      return block.shape === 'cube' && block.hardness <= 4 ? Math.min(2.5, seconds) : seconds;
+    }
+    const seconds = block.hardness / Math.min(10, tool.miningMultiplier ?? 1);
+    if (ordinary && bonus > 1 && block.shape === 'cube') {
+      if (tool.toolKind === 'shovel') return Math.max(0.25, seconds);
+      return Math.min(0.4, seconds);
+    }
+    return seconds;
+  }
+  get miningProgress() {
+    return this.progress;
   }
   cancelMining() {
     this.target = '';
     this.progress = 0;
+    this.idle = 0;
+  }
+  decayMining(dt: number, w: WorldAccess, x: number, y: number, z: number) {
+    if (!this.target) return;
+    this.idle += dt;
+    if (this.idle >= miningGrace - 1e-9 || this.target !== keyAt(w, x, y, z) + ':' + w.getBlock(x, y, z))
+      this.cancelMining();
   }
   updateMining(
     dt: number,
@@ -117,18 +141,28 @@ export class FarmingAndInteractSystem {
     inv: InventorySystem,
     x: number,
     y: number,
-    z: number
+    z: number,
+    options: { tap?: boolean } = {}
   ) {
     const id = w.getBlock(x, y, z),
       tool = inv.getSelectedStack()?.itemId ?? null;
-    const key = keyAt(w, x, y, z) + ':' + id + ':' + tool;
+    const key = keyAt(w, x, y, z) + ':' + id;
     if (this.target !== key) {
       this.cancelMining();
       this.target = key;
     }
     const seconds = this.computeMineDuration(id, tool, p.gameMode);
     if (!Number.isFinite(seconds) || !Number.isFinite(dt) || dt < 0) return 0;
-    this.progress += seconds ? dt / seconds : 1;
+    this.idle = 0;
+    // A short press leaves a visible chip. Hard materials still require
+    // proportional effort and cannot be skipped with four quick clicks.
+    let amount = seconds ? dt / seconds : 1;
+    if (options.tap && seconds > 0) {
+      const chip = 0.22 / seconds;
+      const ordinary = this.blocks.get(id).hardness <= ordinaryHardness;
+      amount = Math.max(amount, ordinary ? Math.min(0.4, Math.max(0.25, chip)) : chip);
+    }
+    this.progress += amount;
     if (this.progress < 1 - 1e-9) return this.progress;
     this.cancelMining();
     return this.breakBlock(w, p, inv, x, y, z) ? 1 : 0;
@@ -168,9 +202,14 @@ export class FarmingAndInteractSystem {
       if (s) this.drop(w, pos, s.itemId, s.count);
     const tool = this.items.get(inv.getSelectedStack()?.itemId ?? '');
     const min = block.minToolTier ?? 'none';
+    const tier = tool?.toolTier ?? 'none';
+    // The starter sword can collect stone and coal. Higher-tier ores still need a pickaxe.
     const harvest =
       min === 'none' ||
-      (tool?.toolKind === block.preferredTool && tiers[tool?.toolTier ?? 'none'] >= tiers[min]);
+      (min === 'wood' && !!offToolSpeed[tier]) ||
+      (tool?.toolKind === block.preferredTool && tiers[tier] >= tiers[min]);
+    if (p.gameMode === 'survival' && !harvest && block.preferredTool === 'pickaxe')
+      this.bus.emit('toast:show', { text: '아이템을 얻으려면 알맞은 등급의 곡괭이가 필요하다.' });
     if (p.gameMode === 'survival' && harvest) {
       let item = block.dropItem === undefined ? block.key : block.dropItem,
         count = block.dropCount ?? 1;

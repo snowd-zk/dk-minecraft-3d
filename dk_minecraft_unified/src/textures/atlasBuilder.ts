@@ -570,26 +570,27 @@ export class TextureAtlasBuilder {
   }
   getCrackTextures() {
     return (this.cracks ??= Array.from({ length: 10 }, (_, stage) => {
-      const dst = canvas(),
+      const dst = canvas(32),
         ctx = dst.getContext?.('2d');
       if (ctx) {
         const { line } = brush(ctx),
           rng = mulberry32(907);
-        ctx.globalAlpha = 0.6 + stage * 0.035;
+        const segments: [number, number, number, number][] = [];
         for (let i = 0; i <= stage + 1; i++) {
           const a = i * 2.4,
-            x = Math.round(8 + Math.cos(a) * 4),
-            y = Math.round(8 + Math.sin(a) * 4);
-          line('#201823', 8, 8, x, y);
-          line(
-            '#170f1a',
-            x,
-            y,
-            Math.round(8 + Math.cos(a + 0.3) * 10),
-            Math.round(8 + Math.sin(a + 0.3) * 10)
+            x = Math.round(15 + Math.cos(a) * 8),
+            y = Math.round(15 + Math.sin(a) * 8);
+          segments.push(
+            [15, 15, x, y],
+            [x, y, Math.round(15 + Math.cos(a + 0.3) * 20), Math.round(15 + Math.sin(a + 0.3) * 20)],
+            [x, y, x + Math.round(rng() * 16 - 8), y + Math.round(rng() * 16 - 8)]
           );
-          line('#46384a', x, y, x + Math.round(rng() * 8 - 4), y + Math.round(rng() * 8 - 4));
         }
+        // Draw every rim first so branches never paint over the dark core.
+        ctx.globalAlpha = 0.65;
+        for (const segment of segments) line('#fff0be', ...segment, 3);
+        ctx.globalAlpha = 0.96;
+        for (const segment of segments) line('#1b100e', ...segment, 2);
       }
       return texture(dst);
     }));

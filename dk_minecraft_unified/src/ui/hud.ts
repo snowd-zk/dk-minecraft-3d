@@ -116,6 +116,7 @@ export class Hud {
   private stats = '';
   private hot = '';
   private mapTime = 0;
+  private mineBar: HTMLElement;
   private read = (id: string) => document.getElementById(id)!;
   constructor(readonly root: HTMLElement) {
     root.innerHTML = `<nav id="quick">${[
@@ -128,11 +129,24 @@ export class Hud {
       .map(([label, key]) => `<button data-key="${key}">${label}<kbd>${key}</kbd></button>`)
       .join('')}</nav>
    <div id="boss" hidden></div><aside id="map"><canvas id="radar" width="128" height="128"></canvas><div id="location"></div></aside>
-   <pre id="debug" hidden></pre><div id="cross"></div><div id="hint" hidden></div><div id="flight" hidden></div>
+   <pre id="debug" hidden></pre><div id="cross"></div>
+   <div id="mine-bar" role="progressbar" aria-label="채굴" hidden><i></i></div>
+   <div id="hint" hidden></div><div id="flight" hidden></div>
    <section id="belt"><div id="held"></div><div id="stats"></div><div id="hot"></div></section>
    <div id="pad"><div id="stick"><i></i></div><div id="thumbs">
    <button data-touch="attack">공격<small>채굴</small></button><button data-touch="use">사용<small>설치</small></button>
    <button data-touch="jump">점프<small>활공</small></button><button data-touch="rocket">로켓<small>길게 시점</small></button></div></div>`;
+    this.mineBar = root.querySelector<HTMLElement>('#mine-bar')!;
+  }
+  updateMining(progress: number) {
+    if (progress <= 0) {
+      if (!this.mineBar.hidden) this.mineBar.hidden = true;
+      return;
+    }
+    this.mineBar.hidden = false;
+    const percent = Math.max(1, Math.round(progress * 100));
+    this.mineBar.setAttribute('aria-valuenow', String(percent));
+    this.mineBar.style.setProperty('--mined', percent + '%');
   }
   notify(text: string, badge = false) {
     const box = document.createElement('div');

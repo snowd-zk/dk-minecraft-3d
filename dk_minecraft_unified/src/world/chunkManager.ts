@@ -94,6 +94,8 @@ export class ChunkManager implements WorldAccess {
   private userMarkers = new Map<string, WorldMarker[]>();
   private light = new LightEngine();
   private mesher = new ChunkMesher();
+  private editedChunks = new Set<Chunk>();
+  private brokenChunks = new Set<Chunk>();
   private noise: ValueNoise2D;
   private caves: ValueNoise3D;
   private options: ChunkManagerOptions;
@@ -396,6 +398,8 @@ export class ChunkManager implements WorldAccess {
     if (this.chunks.size >= this.maxChunks) {
       const first = this.chunks.values().next().value!;
       this.chunks.delete(key(first.cx, first.cz));
+      this.editedChunks.delete(first);
+      this.brokenChunks.delete(first);
       first.dispose();
       this.markNeighbors(first.cx, first.cz);
     }
@@ -432,6 +436,8 @@ export class ChunkManager implements WorldAccess {
     c.setBlock(Math.floor(x) & 15, y, Math.floor(z) & 15, id, meta);
     this.light.invalidate(c);
     this.markNeighbors(c.cx, c.cz);
+    this.editedChunks.delete(c);
+    this.editedChunks.add(c);
     if (markUserEdit) {
       (this.edits[this.dimension] ??= Object.create(null))[[x, y, z].join(',')] = [id, meta & 255];
       this.indexEdit(x, y, z, id, meta & 255);
@@ -495,6 +501,8 @@ export class ChunkManager implements WorldAccess {
   private reset() {
     for (const c of this.chunks.values()) c.dispose();
     this.chunks.clear();
+    this.editedChunks.clear();
+    this.brokenChunks.clear();
     this.terrain.clear();
     this.decorations.clear();
   }
@@ -520,13 +528,40 @@ export class ChunkManager implements WorldAccess {
     this.userMarkers.clear();
     for (const c of previous) this.ensureChunk(c.cx, c.cz);
   }
+  // Secondary edits (e.g. decaying leaves) must not delay the mined cell or
+  // the newly exposed faces in adjacent chunks at a seam.
+  prioritizeBreak(x: number, y: number, z: number) {
+    const include = (a: number, b: number) => {
+      const c = this.getChunk(sector(a), sector(b));
+      if (c) this.brokenChunks.add(c);
+    };
+    include(x, z);
+    for (const d of [-1, 1]) {
+      if (sector(x + d) !== sector(x) && this.getBlock(x + d, y, z)) include(x + d, z);
+      if (sector(z + d) !== sector(z) && this.getBlock(x, y, z + d)) include(x, z + d);
+    }
+  }
   updateMeshes(budgetMs = 5) {
+    if (budgetMs <= 0) return 0;
     const start = performance.now(),
       o = this.options;
     let built = 0;
-    for (const c of [...this.chunks.values()].reverse()) {
+    // Streaming touches the camera chunk every frame, independently of the edit order.
+    // Finish the newest edit (including seam lighting) before budgeting background work.
+    const pending = new Set([
+      ...this.brokenChunks,
+      ...[...this.editedChunks].reverse(),
+      ...[...this.chunks.values()].reverse()
+    ]);
+    for (const c of pending) {
+      const immediate = this.brokenChunks.delete(c) || (built === 0 && this.editedChunks.has(c));
+      if (this.getChunk(c.cx, c.cz) !== c) {
+        this.editedChunks.delete(c);
+        continue;
+      }
+      if (!immediate && performance.now() - start >= budgetMs) break;
+      this.editedChunks.delete(c);
       if (!c.dirty && !c.lightDirty) continue;
-      if (performance.now() - start >= budgetMs) break;
       if (c.lightDirty) this.light.computeChunkLighting(c, this, this.blocks, this.hasSkyLight);
       if (!o.atlas || !o.materialOpaque || !o.materialTranslucent) {
         c.dirty = false;
@@ -540,11 +575,11 @@ export class ChunkManager implements WorldAccess {
         [0, 1],
         [0, -1]
       ]) {
-        if (performance.now() - start >= budgetMs) return built;
+        if (!immediate && performance.now() - start >= budgetMs) return built;
         const other = this.getChunk(c.cx + dx, c.cz + dz);
         if (other?.lightDirty) this.light.computeChunkLighting(other, this, this.blocks, this.hasSkyLight);
       }
-      if (performance.now() - start >= budgetMs) break;
+      if (!immediate && performance.now() - start >= budgetMs) break;
       this.mesher.buildChunkMeshes(c, this, this.blocks, o.atlas, o.materialOpaque, o.materialTranslucent);
       for (const mesh of [c.opaqueMesh, c.translucentMesh]) if (mesh) o.scene?.add(mesh);
       built++;

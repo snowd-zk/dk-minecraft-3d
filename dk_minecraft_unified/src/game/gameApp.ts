@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import {
   CORE_BLOCKS as B,
   CHUNK_HEIGHT,
+  type BlockMaterial,
+  type SoundKind,
   type PlayerState,
   type WorldSaveSnapshot,
   type GameMode,
@@ -44,6 +46,23 @@ export type StartOptions = {
 type Save = WorldSaveSnapshot & { rings?: string[] };
 type Travel = GameEventMap['dimension:request_travel'];
 export const armorSlots: ArmorSlot[] = ['helmet', 'chestplate', 'leggings', 'boots'];
+
+function materialSound(material: BlockMaterial): SoundKind {
+  switch (material) {
+    case 'grass':
+    case 'dirt':
+    case 'leaves':
+      return 'step_grass';
+    case 'wood':
+      return 'step_wood';
+    case 'nether':
+      return 'step_nether';
+    case 'sand':
+      return 'step_sand';
+    default:
+      return 'step_stone';
+  }
+}
 
 // Fixed features override the seed at landing pads. Match their spawn rules and atmosphere.
 class LandingBiomes extends BiomeRegistry {
@@ -121,7 +140,7 @@ export class GameApp {
   private hunger = 0;
   private attackDelay = 0;
   private lastAttack = false;
-  private progress = 0;
+  private unbreakableDelay = 0;
   private lastBiome = '';
   private queue: [number, number][] = [];
   private center = '';
@@ -232,12 +251,13 @@ export class GameApp {
     this.bus.on('player:damaged', () => {
       if (p.hp <= 0) this.died = true;
     });
-    this.bus.on('block:broken', (e) =>
+    this.bus.on('block:broken', (e) => {
+      if (e.byPlayer && e.dimension === this.world.dimension) this.world.prioritizeBreak(e.x, e.y, e.z);
       this.mobs.particles.spawnBlockDebris(
         { x: e.x + 0.5, y: e.y + 0.5, z: e.z + 0.5 },
         blocks.get(e.blockId).mapColor
-      )
-    );
+      );
+    });
     this.bus.on('mob:killed', () => (p.xp += 3));
     this.bus.on('item:smelted', (e) => (p.xp += e.count));
     this.bus.on('item:picked', (e) => {
@@ -666,11 +686,13 @@ export class GameApp {
       z: v.z
     });
   }
+  get progress() {
+    return this.farm.miningProgress;
+  }
   cancelAttack() {
     this.farm.cancelMining();
-    this.progress = 0;
   }
-  private attack(dt: number, aim: ReturnType<GameApp['aim']>) {
+  private attack(dt: number, aim: ReturnType<GameApp['aim']>, tap: boolean) {
     const { origin, dir, mob, hit: h } = aim;
     if (mob || !h.hit) {
       this.cancelAttack();
@@ -683,12 +705,23 @@ export class GameApp {
           this.mobs.particles.spawnBlockDebris(origin.clone().addScaledVector(dir, i), '#bcfcff', 3);
       }
     } else {
-      if (this.attackDelay <= 0) {
+      const block = this.content.blocks.get(h.blockId);
+      if (tap || this.attackDelay <= 0) {
         this.model.swing();
         this.attackDelay = 0.22;
+        const point = origin.clone().addScaledVector(dir, Math.max(0, h.distance - 0.04));
+        this.mobs.particles.spawnBlockDebris(point, block.mapColor, 4);
+        this.bus.emit('sound:play', { kind: materialSound(block.material), pitch: 1.45 });
       } else if (this.player.gameMode === 'creative') return;
-      this.progress = this.farm.updateMining(dt, this.world, this.player, this.inv, h.x, h.y, h.z);
-      if (this.progress >= 1) this.cancelAttack();
+      if (block.indestructible) {
+        this.cancelAttack();
+        if (this.unbreakableDelay <= 0) {
+          this.toast(block.name + '은 부술 수 없다.');
+          this.unbreakableDelay = 1.5;
+        }
+        return;
+      }
+      this.farm.updateMining(dt, this.world, this.player, this.inv, h.x, h.y, h.z, { tap });
     }
   }
   private checkRings(prev: Vec3) {
@@ -714,7 +747,7 @@ export class GameApp {
       }
     }
   }
-  tick(delta: number, input: PlayerInput = {}, attack = false) {
+  tick(delta: number, input: PlayerInput = {}, attack = false, attackTap = false) {
     const dt = Math.max(0, Math.min(0.05, delta)),
       p = this.player;
     const prev = { x: p.x, y: p.y, z: p.z };
@@ -726,18 +759,7 @@ export class GameApp {
       if (this.steps > 2) {
         this.steps = 0;
         const mat = this.content.blocks.get(this.world.getBlock(p.x, p.y - 0.1, p.z)).material;
-        this.bus.emit('sound:play', {
-          kind:
-            mat === 'grass' || mat === 'dirt'
-              ? 'step_grass'
-              : mat === 'wood'
-                ? 'step_wood'
-                : mat === 'nether'
-                  ? 'step_nether'
-                  : mat === 'sand'
-                    ? 'step_sand'
-                    : 'step_stone'
-        });
+        this.bus.emit('sound:play', { kind: materialSound(mat) });
       }
     }
     if (p.gameMode === 'survival' && p.difficulty !== 'peaceful') {
@@ -748,6 +770,7 @@ export class GameApp {
       }
     }
     this.attackDelay -= dt;
+    this.unbreakableDelay -= Math.max(0, delta);
     if (attack && !this.lastAttack && p.gameMode === 'creative') this.attackDelay = 0;
     this.lastAttack = attack;
     if (p.hp <= 0) this.died = true;
@@ -770,9 +793,15 @@ export class GameApp {
       return;
     }
     this.enterBiome();
-    const aim = this.aim();
-    if (attack) this.attack(dt, aim);
-    else this.cancelAttack();
+    let aim = this.aim();
+    if (attack || attackTap) {
+      this.attack(dt, aim, attackTap);
+      const h = aim.hit;
+      // Retarget the outline in the same frame as a break or a kill.
+      if ((aim.mob && !aim.mob.alive) || (h.hit && this.world.getBlock(h.x, h.y, h.z) !== h.blockId))
+        aim = this.aim();
+    } else if (aim.mob || !aim.hit.hit) this.cancelAttack();
+    else this.farm.decayMining(Math.max(0, delta), this.world, aim.hit.x, aim.hit.y, aim.hit.z);
     this.view?.setTarget(aim.mob ? null : aim.hit, this.progress);
     p.level = Math.floor(p.xp / 100);
   }
@@ -798,17 +827,32 @@ export class GameApp {
       const arm = camera.position.distanceTo(origin);
       const right = new THREE.Vector3(Math.cos(p.yaw), 0, -Math.sin(p.yaw));
       const up = new THREE.Vector3().crossVectors(right, dir);
+      // Clear the helmet and swinging arm when aiming at the ground near our feet.
+      const down = THREE.MathUtils.smoothstep(-p.pitch, 0.35, 1.1);
       const boom = camera.position
         .clone()
         .sub(origin)
-        .addScaledVector(right, arm * Math.min(0.34, 0.27 * camera.aspect))
-        .addScaledVector(up, arm * (camera.aspect < 0.85 ? 0.35 : 0.17));
+        .addScaledVector(right, arm * (Math.min(0.44, 0.3 * camera.aspect) + 0.26 * down))
+        .addScaledVector(up, arm * ((camera.aspect < 0.85 ? 0.4 : 0.24) + 0.4 * down));
       const wall = raycastVoxel(this.world, this.content.blocks, origin, boom, boom.length());
       camera.position
         .copy(origin)
         .addScaledVector(boom.normalize(), Math.max(0.02, wall.distance - (wall.hit ? 0.17 : 0)));
-      camera.lookAt(origin.clone().addScaledVector(dir, reach));
-      if (wall.distance < 1.35) this.model.root.visible = false;
+      const focus = origin.clone().addScaledVector(dir, reach);
+      const sight = focus.clone().sub(camera.position);
+      // A clear boom does not guarantee a clear line from the shoulder to the target.
+      const front = raycastVoxel(this.world, this.content.blocks, camera.position, sight, sight.length() + 1e-5);
+      const sameBlock = hit.hit && front.hit && front.x === hit.x && front.y === hit.y && front.z === hit.z;
+      const obstructed = mob || !hit.hit ? front.hit && front.distance < sight.length() : !sameBlock;
+      if (obstructed) {
+        // The controller already checked the centered boom for collisions.
+        camera.position.copy(origin).addScaledVector(dir, -arm);
+        this.model.root.visible = false;
+      } else {
+        const clearance = new THREE.Ray(camera.position, sight.normalize()).distanceToPoint(origin);
+        if (wall.distance < 1.35 || clearance < 0.55) this.model.root.visible = false;
+      }
+      camera.lookAt(focus);
     } else if (p.cameraMode === 'first_person' && view.camera.aspect < 1) {
       this.model.fpRoot.position.x *= view.camera.aspect * 0.75;
       this.model.fpRoot.rotation.z += 0.48;
