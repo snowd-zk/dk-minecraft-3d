@@ -10,11 +10,12 @@ import type {
   WorldAccess
 } from '../core/contracts';
 import type { BlockRegistry, ItemRegistry } from '../core/registries';
+import type { DroppedItem } from './droppedItem';
 import type { ParticleSystem } from '../engine/particleSystem';
 
 export type MobData = Record<string, unknown>;
 export type ConsumeItem = (itemId: ItemId, count: number) => boolean | void;
-export type DamageSource = 'player' | 'arrow' | 'lava' | 'fire' | 'environment';
+export type DamageSource = 'player' | 'arrow' | 'lava' | 'fire' | 'fall' | 'water' | 'environment';
 export interface HitSphere extends Vec3 {
   radius: number;
 }
@@ -35,7 +36,8 @@ export interface MobUpdateContext {
   heldItemId: ItemId | null;
   damagePlayer(amount: number, source: string): void;
   shoot(kind: 'arrow' | 'breath', origin: Vec3, target: Vec3, damage: number, source: string): void;
-  takeGold(pos: Vec3): boolean;
+  findGold(pos: Vec3): DroppedItem | undefined;
+  takeGold(drop: DroppedItem): boolean;
 }
 export interface MobHitContext extends MobUpdateContext {
   damage: number;
@@ -58,6 +60,7 @@ export interface MobEntity extends Vec3 {
   height: number;
   hurtFlashTimer: number;
   aiState: string;
+  isBurning?: boolean;
   isBaby: boolean;
   alive: boolean;
   mesh: THREE.Group | null;

@@ -4,9 +4,15 @@ import { BaseMob, box, eyes, joint } from '../shared';
 
 const jobs: TradeOffer['profession'][] = ['farmer', 'shepherd', 'carpenter', 'weaponsmith'];
 export class Villager extends BaseMob {
+  private cottage = false;
   readonly profession: TradeOffer['profession'];
   constructor(p: Vec3, dim: DimensionId, data?: MobData) {
     super('villager', p, dim, 20, 0.38, 1.95);
+    if (typeof data?.homeX === 'number' && typeof data.homeZ === 'number') {
+      this.cottage = true;
+      this.home.x = data.homeX;
+      this.home.z = data.homeZ;
+    }
     this.profession =
       jobs.find((job) => job === data?.profession) ?? jobs[Math.floor(Math.random() * jobs.length)];
     const color = [0xefbb46, 0xe7e3cd, 0xb55e36, 0x445263][jobs.indexOf(this.profession)];
@@ -30,6 +36,18 @@ export class Villager extends BaseMob {
     return true;
   }
   protected think(ctx: MobUpdateContext) {
+    const danger = ctx.getMobsInRadius(this, 8).find((m) => m.type === 'zombie' || m.type === 'creeper');
+    if (ctx.isNight || danger) {
+      this.aiState = 'flee';
+      if (this.cottage && this.z > this.home.z + 2.5 && Math.abs(this.x - this.home.x) > 0.25)
+        this.moveTo({ ...this.home, z: this.home.z + 3 }, 3.6);
+      else if (!this.cottage && danger && Math.hypot(danger.x - this.home.x, danger.z - this.home.z) < 2)
+        this.moveTo(danger, -3.6);
+      else this.moveTo(this.home, 3.6, 0.2);
+      return;
+    }
+    if (this.aiState === 'flee') this.vx = this.vz = 0;
+    this.aiState = 'idle';
     this.wander(ctx, 0.85, 6);
   }
 }

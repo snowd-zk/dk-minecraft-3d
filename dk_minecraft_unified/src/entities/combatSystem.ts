@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { ItemId, Vec3 } from '../core/contracts';
 import { raycastVoxel } from '../engine/raycaster';
 import type { ConsumeItem, HitSphere, MobEntity, MobUpdateContext } from './mobTypes';
+import { Enderman } from './mobs/enderman';
 import { above, box, distance, disposeObject, safeLanding, vector, visible } from './shared';
 
 type ProjectileKind = 'arrow' | 'breath' | 'ender_pearl';
@@ -286,7 +287,7 @@ export class CombatSystem {
     const hit = raycastVoxel(ctx.world, ctx.blocks, p, ray.direction, len);
     if (source === 'player' && kind === 'arrow') {
       const m = trace(ctx, ray, len)?.mob;
-      if (m) {
+      if (m && !(m instanceof Enderman && m.dodgeArrow(ctx))) {
         m.onHit({ ...ctx, damage, source: 'arrow' });
         return true;
       }
@@ -369,6 +370,13 @@ export class CombatSystem {
         ctx.particles.spawnDragonBreath(cloud.pos);
         if (distance(cloud.pos, ctx.player) < 3) ctx.damagePlayer(2, 'dragon_breath');
       }
+    }
+  }
+  clearArrowsFrom(source: string) {
+    for (const shot of this.shots) {
+      if (shot.kind !== 'arrow' || shot.source !== source) continue;
+      this.shots.delete(shot);
+      disposeObject(shot.mesh);
     }
   }
   clearProjectiles() {

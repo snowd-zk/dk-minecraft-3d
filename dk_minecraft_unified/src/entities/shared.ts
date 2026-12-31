@@ -112,6 +112,7 @@ export abstract class BaseMob implements MobEntity {
   protected legs: THREE.Group[] = [];
   protected stride = 0;
   protected floating = false;
+  protected terminalSpeed = 18;
   private knockbackTimer = 0;
   private turnIn = 0;
   private flash = new Map<THREE.MeshLambertMaterial, number>();
@@ -214,8 +215,11 @@ export abstract class BaseMob implements MobEntity {
   }
   private physics(ctx: MobUpdateContext) {
     const { blocks, world } = ctx;
-    const solid = (x: number, y: number, z: number) =>
-      blocks.isSolid(world.getBlock(Math.floor(x), Math.floor(y), Math.floor(z)));
+    const solid = (x: number, y: number, z: number) => {
+      const id = world.getBlock(Math.floor(x), Math.floor(y), Math.floor(z));
+      if (this.type === 'villager' && (id === B.OAK_DOOR_BOTTOM || id === B.OAK_DOOR_TOP)) return false;
+      return blocks.isSolid(id);
+    };
     const clear = (x: number, y: number, z: number) => {
       for (let j = Math.floor(y); j < y + this.height - 0.001; j++) if (solid(x, j, z)) return false;
       return true;
@@ -233,7 +237,10 @@ export abstract class BaseMob implements MobEntity {
           solid(x, this.y - 0.1, z) ||
           solid(x, this.y - 1.1, z) ||
           (guardEdge && solid(x, Math.floor(this.y) - 2, z)) ||
-          this.type === 'magma_cube'
+          this.type === 'magma_cube' ||
+          (this.aiState === 'flee' &&
+            (this.type === 'zombie' || this.type === 'skeleton') &&
+            world.getBlock(Math.floor(x), Math.floor(this.y - 0.1), Math.floor(z)) === B.WATER)
         ) {
           this.x = x;
           this.z = z;
@@ -243,7 +250,7 @@ export abstract class BaseMob implements MobEntity {
         this.x = x;
         this.z = z;
       }
-      this.vy = Math.max(-18, this.vy - 19 * dt);
+      this.vy = Math.max(-this.terminalSpeed, this.vy - 19 * dt);
       const y = this.y + this.vy * dt;
       const below = world.getBlock(Math.floor(this.x), Math.floor(y), Math.floor(this.z));
       this.grounded =

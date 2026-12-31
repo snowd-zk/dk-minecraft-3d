@@ -654,6 +654,7 @@ export type SoundKind =
   | 'magma_jump'
   | 'enderman_teleport'
   | 'dragon_roar'
+  | 'creeper_hiss'
   | 'explosion'
   | 'level_up'
   | 'redstone'

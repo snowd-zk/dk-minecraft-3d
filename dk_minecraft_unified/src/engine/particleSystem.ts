@@ -83,6 +83,10 @@ export class ParticleSystem {
   spawnBlockDebris(p: Vec3, color: string, count = 14) {
     this.burst(p, color, count, 5, 11, 0.075, 0.62);
   }
+  spawnEmbers(p: Vec3) {
+    for (const color of ['#ff7711', '#ffdf47'])
+      this.emit(p, color, rnd(), 1.5 + Math.random(), rnd(), 0.062, 0.54, 0.6);
+  }
   spawnRocketTrail(p: Vec3) {
     this.burst(p, '#ff9632', 3, 1.6, 1, 0.065, 0.43);
     this.burst(p, '#fff2ac', 2, 1, 2, 0.04, 0.65);

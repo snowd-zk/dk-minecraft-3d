@@ -72,7 +72,7 @@ const biome: BiomeDefinition = {
         x: x + (i % 2 ? 2 : -2),
         y: y + 1,
         z: z + (i < 2 ? -1 : 1),
-        data: { profession }
+        data: { profession, homeX: x + (i % 2 ? 3 : -4) + 0.5, homeZ: z - 4.5 }
       });
     });
     for (let i = -6; i <= 6; i++)
@@ -85,13 +85,24 @@ const biome: BiomeDefinition = {
         }
       }
   },
-  spawns: ['sheep', 'cow', 'pig', 'chicken'].map((mobType) => ({
-    mobType,
-    weight: 5,
-    minPack: 2,
-    maxPack: 4,
-    maxPerArea: 12,
-    timeOfDay: 'day'
-  }))
+  spawns: [
+    ...['zombie', 'skeleton', 'creeper'].map((mobType) => ({
+      mobType,
+      weight: 2,
+      minPack: 1,
+      maxPack: 2,
+      maxPerArea: 4,
+      timeOfDay: 'night' as const,
+      minDifficulty: 'easy' as const
+    })),
+    ...['sheep', 'cow', 'pig', 'chicken'].map((mobType) => ({
+      mobType,
+      weight: 5,
+      minPack: 2,
+      maxPack: 4,
+      maxPerArea: 12,
+      timeOfDay: 'day' as const
+    }))
+  ]
 };
 export default biome;

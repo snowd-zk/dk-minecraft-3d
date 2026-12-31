@@ -84,6 +84,7 @@ const sounds: Record<SoundKind, Voice[]> = {
     ['sawtooth', 118, 37, 0.14, 1.4],
     ['noise', 710, 70, 0.48, 1.5]
   ],
+  creeper_hiss: [['noise', 3100, 6400, 0.26, 1.5]],
   explosion: [
     ['noise', 1040, 46, 0.55, 1.08],
     ['sine', 158, 28, 0.35, 0.77]

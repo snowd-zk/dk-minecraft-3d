@@ -236,6 +236,7 @@ export class GameApp {
       atlas: view ? atlas : undefined,
       mobs: {
         ...adapter,
+        deferNightSpawns: true,
         spawnPack: (rule, count, pos, dim) => {
           if (this.mobs.getMobsInRadius(pos, 48, dim).length < 36) adapter.spawnPack(rule, count, pos, dim);
         }
@@ -571,7 +572,7 @@ export class GameApp {
   }
   hint({ hit, mob } = this.aim()) {
     const id = this.held;
-    if (mob?.type === 'villager') return '주민 거래';
+    if (mob?.type === 'villager') return mob.aiState === 'flee' ? '' : '주민 거래';
     if (mob?.type === 'piglin' && mob.aiState === 'neutral' && id === 'gold_ingot') return '피글린 물물교환';
     if (mob?.type === 'lanterntail' && (id === 'gold_nugget' || id === 'gold_ingot'))
       return '등불꼬리 진정시키기';

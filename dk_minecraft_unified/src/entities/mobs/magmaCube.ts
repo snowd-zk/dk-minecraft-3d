@@ -23,7 +23,7 @@ export class MagmaCube extends BaseMob {
     });
   }
   protected immune(ctx: MobHitContext) {
-    return ctx.source === 'fire' || ctx.source === 'lava';
+    return ctx.source === 'fall' || ctx.source === 'fire' || ctx.source === 'lava';
   }
   protected think(ctx: MobUpdateContext) {
     this.jumpIn -= ctx.dt;

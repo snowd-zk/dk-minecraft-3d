@@ -1,10 +1,11 @@
-import type { DimensionId, Vec3 } from '../../core/contracts';
+import { CORE_BLOCKS as B, type DimensionId, type Vec3 } from '../../core/contracts';
 import type { MobHitContext, MobUpdateContext } from '../mobTypes';
 import { BaseMob, above, box, distance, joint, safeLanding, vector, visible } from '../shared';
 
 export class Enderman extends BaseMob {
   private jaw = box(this.mesh, 0x17131e, 0.54, 0.15, 0.55, 0, 2.43);
   private teleportIn = 2;
+  private waterDamageAt = 0;
   constructor(p: Vec3, dim: DimensionId) {
     super('enderman', p, dim, 40, 0.35, 2.96);
     box(this.mesh, 0x100d16, 0.48, 0.91, 0.29, 0, 1.98);
@@ -18,24 +19,45 @@ export class Enderman extends BaseMob {
     }
   }
   private teleport(ctx: MobUpdateContext) {
+    this.teleportIn = 3;
     const start = Math.random() * Math.PI * 2;
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 24; i++) {
       const angle = start + (i * Math.PI) / 6;
+      const radius = i < 12 ? 5 : 10;
       const p = safeLanding(
         ctx,
-        { x: this.x + Math.sin(angle) * 5, y: this.y, z: this.z + Math.cos(angle) * 5 },
+        { x: this.x + Math.sin(angle) * radius, y: this.y, z: this.z + Math.cos(angle) * radius },
         3,
-        0
+        1
       );
       if (!p) continue;
       ctx.particles.spawnBlockDebris(this, '#bb64fd');
-      Object.assign(this, p, { vy: 0 });
+      Object.assign(this, p, { vx: 0, vy: 0, vz: 0 });
       this.sync();
       ctx.particles.spawnBlockDebris(this, '#bb64fd');
       ctx.eventBus.emit('sound:play', { kind: 'enderman_teleport' });
-      break;
+      return true;
     }
-    this.teleportIn = 3;
+    return false;
+  }
+  dodgeArrow(ctx: MobUpdateContext) {
+    this.aiState = 'angry';
+    return this.teleport(ctx);
+  }
+  private escapeWater(ctx: MobUpdateContext) {
+    if (!this.alive || ctx.time < this.waterDamageAt) return false;
+    for (let y = Math.floor(this.y); y < this.y + this.height; y++) {
+      if (ctx.world.getBlock(Math.floor(this.x), y, Math.floor(this.z)) !== B.WATER) continue;
+      this.onHit({ ...ctx, source: 'water', damage: 2 });
+      if (this.alive && !this.teleport(ctx)) this.waterDamageAt = ctx.time + 0.5;
+      return true;
+    }
+    return false;
+  }
+  update(ctx: MobUpdateContext) {
+    if (this.escapeWater(ctx)) return;
+    super.update(ctx);
+    this.escapeWater(ctx);
   }
   protected struck(ctx: MobHitContext) {
     if (this.hp > 0 && (ctx.source === 'player' || ctx.source === 'arrow')) {
@@ -59,10 +81,6 @@ export class Enderman extends BaseMob {
       visible(ctx, eye, target)
     )
       this.aiState = 'angry';
-    const wet = ctx.blocks.isLiquid(
-      ctx.world.getBlock(Math.floor(this.x), Math.floor(this.y), Math.floor(this.z))
-    );
-    if (wet) this.teleport(ctx);
     if (this.aiState === 'angry') {
       this.jaw.position.y = 2.26 + Math.sin(ctx.time * 38) * 0.065;
       if ((this.teleportIn -= ctx.dt) <= 0 && distance(this, p) > 4) this.teleport(ctx);

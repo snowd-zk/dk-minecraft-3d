@@ -325,6 +325,7 @@ const ingredients: Record<string, [string, string, number?]> = {
   gunpowder: ['화약', '686570'],
   gold_nugget: ['금 조각', 'ffd54c'],
   paper: ['종이', 'fff6df'],
+  egg: ['달걀', 'fff4d8'],
   feather: ['깃털', 'edecef'],
   bone: ['뼈', 'e6ddca']
 };
@@ -372,6 +373,7 @@ export class ItemRegistry {
         fuelSeconds
       });
     const food: Record<string, [string, number, string, number?]> = {
+      rotten_flesh: ['썩은 살점', 2, '986146', 0],
       apple: ['사과', 4, 'ef3938'],
       golden_apple: ['황금 사과', 4, 'ffca27', 8],
       bread: ['빵', 5, 'd89137'],

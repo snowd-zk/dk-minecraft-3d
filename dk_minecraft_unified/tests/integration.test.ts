@@ -1120,3 +1120,98 @@ it('reports the new shoulder crosshair to the HUD after the camera moves', () =>
   expect(rendered?.mob?.id).toBe(g.aim().mob?.id);
   view.dispose();
 });
+
+it('uses current torch light across a chunk seam before meshes rebuild', () => {
+  const g = boot();
+  const { world, mobs, player } = g;
+  const x = 16,
+    y = 92,
+    z = 3;
+  world.setBlock(x, y - 1, z, B.STONE);
+  world.setBlock(x - 1, y, z, B.TORCH);
+  world.addMarker({ type: 'mob_pack', x, y, z, data: { mobType: 'zombie' } });
+  const atMarker = () => mobs.getMobsInRadius({ x: x + 0.5, y, z: z + 0.5 }, 0.1, 'overworld');
+  expect(world.getLight(x, y, z).block).toBeGreaterThan(7);
+  mobs.update(0, world, world.blocks, player, true);
+  expect(atMarker()).toHaveLength(0);
+  world.setBlock(x - 1, y, z, B.AIR);
+  mobs.update(0, world, world.blocks, player, false);
+  expect(atMarker()).toHaveLength(0);
+  mobs.update(0, world, world.blocks, player, true);
+  expect(atMarker().map((m) => m.type)).toEqual(['zombie']);
+});
+
+it('uses the bed interaction to skip to dawn, clear outdoor mobs and keep sheltered mobs', () => {
+  const g = boot();
+  const { world, player, mobs, farm, inv } = g;
+  farm.time.setTimePreset('midnight');
+  g.tick(0);
+  const p = { x: 3.5, y: 75, z: 0.5 };
+  const outside = ['zombie', 'skeleton', 'creeper'].map((type) => mobs.spawnMob(type, p, 'overworld'));
+  const sheltered = mobs.spawnMob('skeleton', { ...p, x: 4.5 }, 'overworld');
+  world.setBlock(4, 79, 0, B.STONE);
+  world.setBlock(1, 54, 0, B.BED_FOOT);
+  const slept = vi.fn();
+  g.bus.on('player:slept', slept);
+  expect(farm.interactBlock(world, player, inv, 1, 54, 0)).toBe(true);
+  expect(slept).toHaveBeenCalledOnce();
+  expect(farm.time.isNight()).toBe(false);
+  expect(outside.every((m) => !m.alive)).toBe(true);
+  expect(sheltered.alive).toBe(true);
+});
+
+it('shows current fire, evacuation and barter status in the aim hint', () => {
+  const g = boot();
+  const hint = { hidden: true, textContent: '' };
+  vi.stubGlobal('document', {
+    getElementById: (id: string) => (id === 'cross' ? { classList: { toggle: vi.fn() } } : hint)
+  });
+  const hud = new Hud({ querySelector: () => ({}) } as unknown as HTMLElement);
+  const { mobs, world, player } = g;
+  const pos = { x: 2.5, y: 64, z: 0.5 };
+  world.setBlock(2, 63, 0, B.STONE);
+  const zombie = mobs.spawnMob('zombie', pos, 'overworld');
+  const villager = mobs.spawnMob('villager', pos, 'overworld');
+  const piglin = mobs.spawnMob('piglin', { ...pos, x: 19.5 }, 'overworld');
+  mobs.update(1.2, world, world.blocks, player, false);
+  piglin.onInteract?.({ ...mobs.context(), heldItemId: 'gold_ingot', consumeItem: () => true });
+  const aim = g.aim();
+  hud.updateAim(g, false, { ...aim, mob: zombie });
+  expect(hint.textContent).toContain('🔥 좀비 16/20');
+  hud.updateAim(g, false, { ...aim, mob: villager });
+  expect(hint.textContent).toContain('대피 중');
+  expect(hint.textContent).not.toContain('거래');
+  hud.updateAim(g, false, { ...aim, mob: piglin });
+  expect(hint.textContent).toContain('교환 중');
+});
+
+it.each(['egg', 'rotten_flesh'])('renders a registered tile and round-trips a dropped %s', async (id) => {
+  const g = boot();
+  const { atlas } = g.content;
+  expect(atlas.getTileUV(id)).not.toEqual(atlas.getTileUV('missing'));
+  g.inv.selectSlot(0);
+  g.inv.hotbar[0] = { itemId: id, count: 2 };
+  g.drop();
+  expect(g.inv.countItem(id)).toBe(1);
+  const drop = g.mobs.drops.listInDimension('overworld').find((d) => d.itemId === id)!;
+  expect(drop.count).toBe(1);
+  Object.assign(g.player, { x: drop.x, z: drop.z });
+  for (let i = 0; i < 20; i++) g.tick(0.05);
+  expect(g.inv.countItem(id)).toBe(2);
+  await g.save();
+  const saved = await g.storage.loadWorld(g.slotId);
+  const next = new GameApp(g.content, start, g.storage, saved!);
+  sessions.push(next);
+  expect(next.inv.countItem(id)).toBe(2);
+  await g.storage.deleteWorld(g.slotId);
+});
+
+it('eats one piece of rotten flesh for a small hunger refill', () => {
+  const g = boot();
+  g.inv.selectSlot(0);
+  g.inv.hotbar[0] = { itemId: 'rotten_flesh', count: 2 };
+  g.player.hunger = 10;
+  g.use();
+  expect(g.player.hunger).toBe(12);
+  expect(g.inv.countItem('rotten_flesh')).toBe(1);
+});

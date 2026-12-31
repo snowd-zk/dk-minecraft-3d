@@ -397,6 +397,27 @@ function itemArt(ctx: Context, item: ItemDefinition) {
     l(c, 6, 7, 8, 9, 2);
     r(c, 10, 1, 5, 5);
     r('#ffbe39', 1, 13, 2, 2);
+  } else if (k === 'egg') {
+    const widths = [4, 6, 8, 8, 10, 10, 12, 12, 12, 12, 10, 10, 8, 6];
+    widths.forEach((w, i) => {
+      const x = 8 - w / 2;
+      r(edge, x, i + 1, w);
+      if (i === 0 || i === widths.length - 1) return;
+      r(shadow, x + 1, i + 1, w - 2);
+      if (i < 11) r(c, x + 1, i + 1, w - (i < 5 ? 2 : 4));
+    });
+    r('#ffffff', 5, 5, 2, 3);
+    r('#ffffff', 6, 4);
+  } else if (k === 'rotten_flesh') {
+    l(edge, 1, 9, 9, 1, 6);
+    l(shadow, 2, 9, 9, 2, 5);
+    l(c, 2, 9, 9, 2, 4);
+    l('#da8c55', 3, 9, 6, 6);
+    r('#da8c55', 10, 3, 3);
+    r('#78833b', 7, 5, 3, 2);
+    r('#a4af4d', 8, 5, 2);
+    r('#78833b', 4, 11, 2, 2);
+    r(edge, 9, 9, 2, 2);
   } else if (k === 'carrot') {
     for (let i = 0; i < 9; i++) r(c, 2 + i, 13 - i - Math.floor(i / 3), 1, 1 + Math.floor(i / 2));
     l('#75b741', 10, 6, 13, 1, 2);

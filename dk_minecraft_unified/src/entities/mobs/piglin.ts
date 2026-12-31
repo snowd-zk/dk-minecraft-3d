@@ -1,4 +1,4 @@
-import type { DimensionId, Vec3 } from '../../core/contracts';
+import { CORE_BLOCKS as B, type DimensionId, type Vec3 } from '../../core/contracts';
 import type { MobData, MobHitContext, MobInteractionContext, MobUpdateContext } from '../mobTypes';
 import { BaseMob, above, angerSign, box, distance, eyes, joint, vector } from '../shared';
 
@@ -26,6 +26,14 @@ export function triggerPiglinPackAggro(ctx: MobUpdateContext, origin: Vec3, reas
   }
   return count;
 }
+// Closest cells first. A piglin checks the area a few times per second.
+const nearby: Vec3[] = [];
+for (let x = -6; x <= 6; x++)
+  for (let y = -6; y <= 6; y++)
+    for (let z = -6; z <= 6; z++) if (x * x + y * y + z * z <= 36) nearby.push({ x, y, z });
+const lengthSq = (v: Vec3) => v.x * v.x + v.y * v.y + v.z * v.z;
+nearby.sort((a, b) => lengthSq(a) - lengthSq(b));
+
 export class Piglin extends BaseMob {
   readonly variant: 'ranged' | 'melee';
   private ears = [joint(this.mesh, -0.38, 1.75), joint(this.mesh, 0.38, 1.75)];
@@ -35,6 +43,30 @@ export class Piglin extends BaseMob {
   private gold = box(this.left, 0xffca24, 0.29, 0.14, 0.17, 0, -0.62, 0.09, 0x8a5100);
   private anger = 0;
   private barterTime = 0;
+  private checkSoulAt = 0;
+  private threat?: Vec3;
+  private avoidSoul(ctx: MobUpdateContext) {
+    if (ctx.time >= this.checkSoulAt) {
+      this.checkSoulAt = ctx.time + 0.25;
+      this.threat = undefined;
+      for (const offset of nearby) {
+        const x = Math.floor(this.x) + offset.x;
+        const y = Math.floor(this.y) + offset.y;
+        const z = Math.floor(this.z) + offset.z;
+        const id = ctx.world.getBlock(x, y, z);
+        if (id === B.SOUL_LANTERN || id === B.SOUL_SAND) {
+          this.threat = { x: x + 0.5, y, z: z + 0.5 };
+          break;
+        }
+      }
+    }
+    if (!this.threat) return false;
+    this.aiState = 'flee';
+    this.sign.visible = false;
+    this.moveTo(this.threat, -3.8);
+    if (!this.vx && !this.vz) this.vz = -3.8;
+    return true;
+  }
   constructor(p: Vec3, dim: DimensionId, data?: MobData) {
     super('piglin', p, dim, 16, 0.42, 1.93);
     this.variant =
@@ -124,6 +156,7 @@ export class Piglin extends BaseMob {
       }
       return;
     }
+    if (this.avoidSoul(ctx)) return;
     const hostile = this.hostile(ctx);
     this.sign.visible = hostile;
     if (hostile) {
@@ -132,8 +165,13 @@ export class Piglin extends BaseMob {
       this.chase(ctx, 3.45, 4, this.variant === 'ranged');
     } else {
       this.aiState = 'neutral';
-      if (ctx.takeGold(this)) this.barter();
-      else this.wander(ctx, 1.1);
+      const gold = ctx.findGold(this);
+      if (gold) {
+        if (distance(this, gold) > 1.8) {
+          this.aiState = 'seek_gold';
+          this.moveTo(gold, 2.5);
+        } else if (ctx.takeGold(gold)) this.barter();
+      } else this.wander(ctx, 1.1);
     }
   }
   protected died(ctx: MobHitContext) {

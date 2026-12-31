@@ -160,9 +160,13 @@ export class Hud {
   updateAim(g: GameApp, touch: boolean, aim = g.aim()) {
     const { mob } = aim;
     const action = g.hint(aim);
-    const target = mob
-      ? (g.content.registry.get(mob.type)?.name ?? mob.type) + ' ' + Math.ceil(mob.hp) + '/' + mob.maxHp
-      : '';
+    let target = '';
+    if (mob) {
+      const name = g.content.registry.get(mob.type)?.name ?? mob.type;
+      target = (mob.isBurning ? '🔥 ' : '') + name + ' ' + Math.ceil(mob.hp) + '/' + mob.maxHp;
+      if (mob.type === 'villager' && mob.aiState === 'flee') target += ' · 대피 중';
+      if (mob.type === 'piglin' && mob.aiState === 'bartering') target += ' · 교환 중';
+    }
     this.read('cross').classList.toggle('combat', !!mob);
     const hint = this.read('hint');
     const text = [target, action && (touch ? '사용' : '우클릭') + ' · ' + action].filter(Boolean).join('　');

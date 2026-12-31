@@ -14,7 +14,9 @@ export class PassiveAnimal extends BaseMob {
   loveTimer = 0;
   breedCooldown = 0;
   private flee = 0;
-  private regrow = 0;
+  private grazing = 0;
+  private layIn = 0;
+  private wings: ReturnType<typeof joint>[] = [];
   private wool = joint(this.mesh);
   private head = joint(this.mesh);
   constructor(
@@ -42,7 +44,13 @@ export class PassiveAnimal extends BaseMob {
     } else if (chicken) {
       box(this.head, 0xffb21e, 0.22, 0.12, 0.17, 0, -0.055, 0.28);
       box(this.head, 0xc93322, 0.12, 0.14, 0.22, 0, 0.25, 0);
-      for (const s of [-1, 1]) box(this.mesh, 0xe7e2d7, 0.12, 0.36, 0.58, s * 0.33, 0.68, -0.06);
+      this.terminalSpeed = 2.4;
+      this.layIn = 90 + Math.random() * 60;
+      for (const s of [-1, 1]) {
+        const wing = joint(this.mesh, s * 0.33, 0.86, -0.06);
+        this.wings.push(wing);
+        box(wing, 0xe7e2d7, 0.12, 0.36, 0.58, 0, -0.18, 0);
+      }
     } else {
       box(this.head, 0xf18f99, 0.27, 0.16, 0.1, 0, -0.09, 0.235);
       for (const s of [-1, 1]) {
@@ -67,7 +75,7 @@ export class PassiveAnimal extends BaseMob {
     if (this.isBaby) return false;
     if (ctx.heldItemId === 'shears' && this.hasWool) {
       this.wool.visible = this.hasWool = false;
-      this.regrow = 22;
+      this.grazing = 0;
       this.drop(ctx, 'wool_white', 3);
       ctx.eventBus.emit('sound:play', { kind: 'shear' });
       return true;
@@ -94,15 +102,39 @@ export class PassiveAnimal extends BaseMob {
     if (this.species === 'cow') this.drop(ctx, 'leather');
     if (this.species === 'chicken') this.drop(ctx, 'feather');
   }
+  update(ctx: MobUpdateContext) {
+    super.update(ctx);
+    this.wings.forEach((wing, i) => {
+      wing.rotation.z = this.vy < 0 ? (i ? 1 : -1) * (1.12 + 0.68 * Math.sin(ctx.time * 38)) : 0;
+    });
+  }
   protected think(ctx: MobUpdateContext) {
     this.loveTimer = Math.max(0, this.loveTimer - ctx.dt);
     this.breedCooldown = Math.max(0, this.breedCooldown - ctx.dt);
-    if (
-      this.species === 'sheep' &&
-      !this.hasWool &&
-      ctx.world.getBlock(Math.floor(this.x), Math.floor(this.y - 0.01), Math.floor(this.z)) === B.GRASS
-    ) {
-      if ((this.regrow -= ctx.dt) <= 0) this.wool.visible = this.hasWool = true;
+    if (this.species === 'chicken' && !this.isBaby && (this.layIn -= ctx.dt) <= 0) {
+      this.drop(ctx, Math.random() < 0.8 ? 'egg' : 'feather');
+      this.layIn = 90 + Math.random() * 60;
+    }
+    if (this.species === 'sheep' && !this.hasWool && this.flee <= 0 && !this.loveTimer) {
+      const x = Math.floor(this.x),
+        y = Math.floor(this.y - 0.01),
+        z = Math.floor(this.z);
+      if (ctx.world.getBlock(x, y, z) === B.GRASS) {
+        this.aiState = 'eating';
+        this.vx = this.vz = 0;
+        this.grazing += ctx.dt;
+        const tilt = Math.min(1, this.grazing * 4);
+        this.head.rotation.x = tilt * (1.1 + 0.12 * Math.sin(ctx.time * 13));
+        this.head.position.y = 0.88 - 0.53 * tilt;
+        if (this.grazing < 1.6 - 1e-8) return;
+        ctx.world.setBlock(x, y, z, B.DIRT);
+        this.wool.visible = this.hasWool = true;
+        ctx.particles.spawnBlockDebris(above(this, 0.12), '#85ab4b', 4);
+      }
+    }
+    if (this.grazing) {
+      this.grazing = 0;
+      this.head.position.y = this.isBaby ? 1.03 : 0.88;
     }
     const mate =
       this.loveTimer > 0 &&

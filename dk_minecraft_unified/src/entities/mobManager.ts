@@ -9,6 +9,7 @@ import {
 import { createEventBus } from '../core/eventBus';
 import { ItemRegistry, type BlockRegistry } from '../core/registries';
 import { ParticleSystem } from '../engine/particleSystem';
+import { canSpawnNightMonster, isExposedToSky, isNightMonster } from '../world/nightSpawning';
 import type { SpawnAdapter } from '../world/chunkManager';
 import { CombatSystem } from './combatSystem';
 import { DroppedItemManager, type Pickup } from './droppedItem';
@@ -16,7 +17,7 @@ import { MobRegistry, registerDefaultMobs } from './mobRegistry';
 import type { DamageSource, MobData, MobEntity, MobUpdateContext } from './mobTypes';
 import { EnderDragonEntity } from './mobs/enderDragon';
 import { Piglin, triggerPiglinPackAggro } from './mobs/piglin';
-import { above, distance, safeLanding } from './shared';
+import { above, distance, safeLanding, visible } from './shared';
 
 export interface MobManagerOptions {
   registry?: MobRegistry;
@@ -50,6 +51,7 @@ export class MobManager {
   private activeDimension?: DimensionId;
   private time = 0;
   private nextNightSpawn = 0;
+  private lastNight?: boolean;
   private adapter?: SpawnAdapter;
   private hadBossBar = false;
   private lastHurtCooldown?: number;
@@ -93,6 +95,15 @@ export class MobManager {
         const witnesses = this.getMobsInRadius(p, 18, p.dimension).filter((m) => m instanceof Piglin);
         if (witnesses.length) triggerPiglinPackAggro(ctx, p, 'gold_mine');
       }),
+      this.eventBus.on('player:slept', () => {
+        const ctx = this.ctx;
+        if (!ctx || ctx.world.dimension !== 'overworld') return;
+        for (const m of this.listInDimension('overworld'))
+          if (isNightMonster(m.type) && isExposedToSky(ctx.world, ctx.blocks, m)) this.remove(m);
+        this.combat.clearArrowsFrom('skeleton');
+        this.nextNightSpawn = this.time + 8;
+        this.lastNight = false;
+      }),
       this.eventBus.on('dragon:defeated', () => {
         this.dragonDefeated = true;
         this.hadBossBar = false;
@@ -105,6 +116,7 @@ export class MobManager {
     if (this.activeDimension === dim) return;
     if (this.activeDimension === 'end') this.hideBossBar();
     this.activeDimension = dim;
+    this.lastNight = undefined;
     this.combat.clearProjectiles();
     this.ctx = undefined;
     this.lastHurtCooldown = undefined;
@@ -124,7 +136,7 @@ export class MobManager {
     if (!this.ctx) throw new Error('Call MobManager.update before combat');
     return this.ctx;
   }
-  spawnMob(type: string, p: Vec3, dim: DimensionId, data?: MobData) {
+  spawnMob(type: string, p: Vec3, dim: DimensionId, data?: MobData): MobEntity {
     const m = this.registry.create(type, p, dim, data);
     this.mobs.add(m);
     if (m.mesh) {
@@ -175,48 +187,61 @@ export class MobManager {
     };
     return this.adapter;
   }
-  // ChunkManager only rolls new chunks. Reuse their rules when night falls in place.
+  private remove(m: MobEntity) {
+    this.pendingGround.delete(m);
+    m.dispose();
+    this.mobs.delete(m);
+  }
   private spawnAtNight(ctx: MobUpdateContext) {
-    const { world, player, blocks, difficulty } = ctx;
+    const { world, player, blocks, difficulty, isNight } = ctx;
     const adapter = this.adapter;
-    if (!adapter || world.dimension !== 'overworld' || !ctx.isNight || difficulty === 'peaceful') return;
-    if (this.time < this.nextNightSpawn) return;
-    this.nextNightSpawn = this.time + 12;
+    if (!adapter || world.dimension !== 'overworld' || difficulty === 'peaceful') return;
+    if (this.lastNight === isNight && this.time < this.nextNightSpawn) return;
+    this.lastNight = isNight;
+    this.nextNightSpawn = this.time + 7 + Math.random() * 2;
     const start = Math.random() * Math.PI * 2;
-    for (let i = 0; i < 8; i++) {
-      const a = start + (i * Math.PI) / 4;
-      const x = Math.floor(player.x + Math.sin(a) * 16),
-        z = Math.floor(player.z + Math.cos(a) * 16);
-      const y = world.getSurfaceY(x, z) + 1;
-      const ground = blocks.get(world.getBlock(x, y - 1, z));
-      if (
-        !ground.solid ||
-        ground.contactDamage ||
-        Math.abs(y - player.y) > 8 ||
-        world.getBlock(x, y, z) ||
-        world.getBlock(x, y + 1, z)
-      )
-        continue;
-      const p = { x: x + 0.5, y, z: z + 0.5 };
-      const rules = world
-        .getBiomeAt(x, z)
-        .spawns.filter(
-          (rule) =>
-            rule.timeOfDay === 'night' &&
-            rule.weight > 0 &&
-            (rule.minDifficulty !== 'normal' || difficulty === 'normal') &&
-            this.registry.get(rule.mobType)?.hostile &&
-            adapter.countNearby(rule.mobType, p, world.dimension) + rule.minPack <= rule.maxPerArea
-        );
-      let n = Math.random() * rules.reduce((sum, r) => sum + r.weight, 0);
-      const rule = rules.find((r) => (n -= r.weight) < 0);
-      if (rule) {
-        adapter.spawnPack(rule, rule.minPack, p, world.dimension);
-        break;
+    for (let i = 0; i < 12; i++) {
+      const a = start + (i * Math.PI) / 6;
+      const radius = 15 + Math.random() * (isNight ? 16 : 6);
+      const x = Math.floor(player.x + Math.sin(a) * radius);
+      const z = Math.floor(player.z + Math.cos(a) * radius);
+      // Sample cave floors at player height as well as the highest surface.
+      const levels = isNight ? [world.getSurfaceY(x, z) + 1] : [];
+      for (const offset of [0, 1, -1, 2, -2, 3, -3, 4, -4]) levels.push(Math.floor(player.y) + offset);
+      for (const y of levels) {
+        const p = { x: x + 0.5, y, z: z + 0.5 };
+        if (
+          Math.abs(y - player.y) > 8 ||
+          distance(p, player) > (isNight ? 32 : 22) ||
+          !canSpawnNightMonster(world, blocks, p, isNight)
+        )
+          continue;
+        const rules = world
+          .getBiomeAt(x, z)
+          .spawns.filter(
+            (r) =>
+              isNightMonster(r.mobType) &&
+              r.weight > 0 &&
+              r.timeOfDay !== 'day' &&
+              (!r.surfaceOnly || y === world.getSurfaceY(x, z) + 1) &&
+              (r.minDifficulty !== 'normal' || difficulty === 'normal') &&
+              adapter.countNearby(r.mobType, player, world.dimension) + r.minPack <= r.maxPerArea &&
+              adapter.countNearby(r.mobType, p, world.dimension) + r.minPack <= r.maxPerArea
+          );
+        let roll = Math.random() * rules.reduce((sum, r) => sum + r.weight, 0);
+        const rule = rules.find((r) => (roll -= r.weight) < 0);
+        if (!rule) continue;
+        for (let j = 0; j < rule.minPack; j++) {
+          const spot = { ...p, x: p.x + (j % 2), z: p.z + Math.floor(j / 2) };
+          const d = distance(spot, player);
+          if (d >= 14 && d <= (isNight ? 32 : 22) && canSpawnNightMonster(world, blocks, spot, isNight))
+            adapter.spawnPack(rule, 1, spot, world.dimension);
+        }
+        return;
       }
     }
   }
-  private markers({ world, difficulty }: MobUpdateContext) {
+  private markers({ world, blocks, isNight, difficulty }: MobUpdateContext) {
     for (const m of world.getMarkers()) {
       if (m.dimension !== world.dimension) continue;
       const key = m.dimension + '/' + m.id;
@@ -233,7 +258,14 @@ export class MobManager {
           def = this.registry.get(type);
         if (!def || (!def.spawnInPeaceful && difficulty === 'peaceful')) continue;
         const count = typeof m.data.count === 'number' ? m.data.count : 1;
-        for (let i = 0; i < count; i++) this.spawnMob(type, { ...pos, x: pos.x + i }, m.dimension, m.data);
+        let spawned = false;
+        for (let i = 0; i < count; i++) {
+          const p = { ...pos, x: pos.x + i };
+          if (isNightMonster(type) && !canSpawnNightMonster(world, blocks, p, isNight)) continue;
+          this.spawnMob(type, p, m.dimension, m.data);
+          spawned = true;
+        }
+        if (!spawned) continue;
       } else if (m.dimension === 'end' && m.type === 'end_crystal') {
         this.crystals.set([pos.x, pos.y, pos.z].join(), pos);
         if (!this.dragonDefeated) this.spawnMob('end_crystal', pos, 'end');
@@ -321,19 +353,24 @@ export class MobManager {
         ),
       damagePlayer: (amount, source) => this.damagePlayer(player, amount, source),
       shoot: (...args) => this.combat.shoot(...args),
-      takeGold: (p) => this.drops.takeGold(p, dim)
+      findGold: (p) => this.drops.findGold(p, dim, (drop) => visible(ctx, above(p, 1.5), above(drop, 0.1))),
+      takeGold: (drop) => this.drops.takeGold(drop)
     };
     this.ctx = ctx;
     this.markers(ctx);
-    if (isNight) this.spawnAtNight(ctx);
-    else this.nextNightSpawn = 0;
+    this.spawnAtNight(ctx);
     const onIsland = dim === 'end' && Math.hypot(player.x, player.z) <= 100;
     if (!onIsland && this.hadBossBar) this.hideBossBar();
     for (const m of [...this.mobs]) {
-      if (!m.alive) {
-        this.pendingGround.delete(m);
-        m.dispose();
-        this.mobs.delete(m);
+      if (
+        !m.alive ||
+        (!isNight &&
+          dim === 'overworld' &&
+          m.dimension === dim &&
+          isNightMonster(m.type) &&
+          distance(m, player) > 22)
+      ) {
+        this.remove(m);
         continue;
       }
       if (m.dimension !== dim) continue;

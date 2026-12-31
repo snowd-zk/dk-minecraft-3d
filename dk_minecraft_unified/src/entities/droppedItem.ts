@@ -55,14 +55,23 @@ export class DroppedItemManager {
     this.drops.add(drop);
     return drop;
   }
-  takeGold(pos: Vec3, dimension: DimensionId) {
+  findGold(pos: Vec3, dimension: DimensionId, canSee: (drop: Vec3) => boolean) {
+    let nearest: DroppedItem | undefined;
+    let range = 8;
     for (const d of this.drops) {
-      if (d.dimension === dimension && d.barterable && d.itemId === 'gold_ingot' && distance(d, pos) <= 1.8) {
-        if (--d.count === 0) this.remove(d);
-        return true;
+      if (d.dimension !== dimension || !d.barterable || d.itemId !== 'gold_ingot') continue;
+      const dist = distance(d, pos);
+      if (dist <= range && canSee(d)) {
+        nearest = d;
+        range = dist;
       }
     }
-    return false;
+    return nearest;
+  }
+  takeGold(drop: DroppedItem) {
+    if (!this.drops.has(drop) || !drop.barterable || drop.itemId !== 'gold_ingot') return false;
+    if (--drop.count === 0) this.remove(drop);
+    return true;
   }
   update(dt: number, world: WorldAccess, blocks: BlockRegistry, player: PlayerState, onPickup: Pickup) {
     const target = above(player, 0.65);

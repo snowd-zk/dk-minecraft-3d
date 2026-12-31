@@ -886,3 +886,364 @@ it('drops follow-up targeting on a turn, obstruction, death or expiry', () => {
   mgr.damageMob(m, 100);
   expect(mgr.combat.findFollowUp(eye, forward)).toBeUndefined();
 });
+
+describe('overworld darkness and sunrise', () => {
+  const monsters = ['zombie', 'skeleton', 'creeper'];
+  function habitat(type: string) {
+    const env = setup();
+    const { world, mgr, blocks, player } = env;
+    const biomes = new BiomeRegistry();
+    biomes.autoDiscover(blocks, mgr.items);
+    const biome = biomes.get('plains_sky')!;
+    vi.spyOn(world, 'getBiomeAt').mockReturnValue({
+      ...biome,
+      spawns: biome.spawns.filter((r) => r.mobType === type).map((r) => ({ ...r, maxPerArea: 1 }))
+    });
+    mgr.createSpawnAdapter(
+      () => (mgr.context().isNight ? 'night' : 'day'),
+      () => player.difficulty
+    );
+    return env;
+  }
+
+  it.each(monsters)('allows %s only in dark cells, respecting the timer and area cap', (type) => {
+    const { tick, mobs, world, player } = habitat(type);
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    const light = vi.spyOn(world, 'getLight');
+    tick(0, false);
+    expect(mobs(type)).toHaveLength(0);
+    light.mockReturnValue({ sky: 15, block: 8, combined: 15 });
+    tick(0);
+    expect(mobs(type)).toHaveLength(0);
+    light.mockReturnValue({ sky: 15, block: 7, combined: 15 });
+    tick(7);
+    expect(mobs(type)).toHaveLength(0);
+    tick(1);
+    const [mob] = mobs(type);
+    expect(mob).toBeDefined();
+    const r = Math.hypot(mob.x - player.x, mob.z - player.z);
+    expect(r).toBeGreaterThanOrEqual(14);
+    expect(r).toBeLessThanOrEqual(32);
+    tick(8);
+    expect(mobs(type)).toHaveLength(1);
+  });
+
+  it.each(monsters)('requires both light levels at most 7 in a daytime cave for %s', (type) => {
+    const { tick, mobs, world } = habitat(type);
+    vi.spyOn(world, 'getBlock').mockImplementation((_x, y) => (y < 10 || y === 14 ? B.STONE : B.AIR));
+    vi.spyOn(world, 'getSurfaceY').mockReturnValue(14);
+    const light = vi.spyOn(world, 'getLight');
+    for (const [sky, block] of [
+      [8, 7],
+      [7, 8],
+      [7, 7]
+    ]) {
+      light.mockReturnValue({ sky, block, combined: Math.max(sky, block) });
+      tick(9, false);
+      expect(mobs(type)).toHaveLength(sky === 7 && block === 7 ? 1 : 0);
+    }
+    expect(mobs(type)[0].y).toBe(10);
+  });
+
+  it.each(['skeleton', 'zombie'])('burns an exposed %s in five fire ticks and drops loot', (type) => {
+    const { mgr, spawn, tick, drops, mobs, player } = setup();
+    const mob = spawn(type, pos(6));
+    const sparks = vi.spyOn(mgr.particles, 'spawnEmbers');
+    tick(0.1);
+    expect(mob.isBurning).toBe(false);
+    tick(0.1, false);
+    expect(mob.isBurning).toBe(true);
+    expect(mob.mesh?.getObjectByName('flames')?.visible).toBe(true);
+    expect(sparks).toHaveBeenCalled();
+    tick(1.1, false);
+    expect(mob.hp).toBe(16);
+    tick(3.6, false);
+    expect(mob.hp).toBe(4);
+    tick(1.2, false);
+    expect(player.hp).toBe(20);
+    expect(mobs(type)).toHaveLength(0);
+    if (type === 'skeleton') {
+      expect([1, 2]).toContain(drops('arrow'));
+      expect([1, 2]).toContain(drops('bone'));
+    } else {
+      expect(drops('rotten_flesh')).toBe(1);
+      expect(mgr.items.get('rotten_flesh')?.foodRestore).toBe(2);
+    }
+  });
+
+  it.each(['zombie', 'skeleton'])('sends a burning %s toward shelter instead of the player', (type) => {
+    const { world, spawn, tick } = setup();
+    const mob = spawn(type, pos(3.5, 0.5));
+    world.setBlock(6, 13, 0, B.STONE);
+    tick(0.05, false);
+    expect(mob.isBurning).toBe(true);
+    expect(mob.vx).toBeGreaterThan(0);
+    for (let i = 0; i < 14; i++) tick(0.05, false);
+    expect(mob.isBurning).toBe(false);
+    expect(mob.hp).toBe(20);
+    world.setBlock(6, 13, 0, B.AIR);
+    tick(0.01, false);
+    expect(mob.isBurning).toBe(true);
+    world.setBlock(Math.floor(mob.x), 10, Math.floor(mob.z), B.WATER);
+    tick(0.01, false);
+    expect(mob.isBurning).toBe(false);
+  });
+
+  it('clears far monsters at dawn and outdoor survivors on sleep without loot or kills', () => {
+    const { world, tick, spawn, mgr, bus } = setup();
+    const killed = vi.fn();
+    bus.on('mob:killed', killed);
+    const far = monsters.map((t) => spawn(t, pos(23)));
+    const near = monsters.map((t) => spawn(t, pos(5)));
+    const cave = spawn('skeleton', pos(-5));
+    world.setBlock(-5, 14, 0, B.STONE);
+    tick(0, false);
+    expect(far.every((m) => !m.alive)).toBe(true);
+    expect(near.every((m) => m.alive)).toBe(true);
+    bus.emit('player:slept', { dayNumber: 2 });
+    expect(near.every((m) => !m.alive && !m.mesh?.parent)).toBe(true);
+    expect(cave.alive).toBe(true);
+    expect(killed).not.toHaveBeenCalled();
+    expect(mgr.drops.listInDimension('overworld')).toHaveLength(0);
+  });
+
+  it('removes incoming skeleton arrows on sleep without deleting the player’s arrow', () => {
+    const { mgr, bus, tick, spawn, scene, player } = setup();
+    spawn('skeleton', pos(0, -8));
+    for (let i = 0; i < 10; i++) tick(0.05);
+    const incoming = scene.getObjectByName('arrow');
+    expect(incoming).toBeDefined();
+    mgr.combat.fireArrow(pos(0, 0, 11), { x: 1, y: 0, z: 0 });
+    bus.emit('player:slept', { dayNumber: 2 });
+    expect(incoming?.parent).toBeNull();
+    expect(scene.getObjectByName('arrow')).toBeDefined();
+    tick(0.5, false);
+    expect(player.hp).toBe(player.maxHp);
+  });
+
+  it('warns once, swells and explodes only at close range in daylight', () => {
+    const { spawn, tick, bus, player } = setup();
+    const mob = spawn('creeper', pos(6));
+    const sounds: string[] = [];
+    bus.on('sound:play', ({ kind }) => sounds.push(kind));
+    tick(2, false);
+    expect(mob.isBurning).toBe(false);
+    expect(mob.x).toBe(6);
+    player.x = 4;
+    tick(0.5, false);
+    expect(mob.aiState).toBe('fuse');
+    expect(mob.mesh?.scale.x).toBeGreaterThan(1);
+    tick(1.2, false);
+    expect(sounds.filter((s) => s === 'creeper_hiss')).toHaveLength(1);
+    expect(sounds).toContain('explosion');
+    expect(mob.alive).toBe(false);
+  });
+
+  it('chases after provocation even in daylight', () => {
+    const { spawn, mgr, tick } = setup();
+    const mob = spawn('creeper', pos(6));
+    mgr.damageMob(mob, 1);
+    tick(0.3, false);
+    expect(mob.aiState).toBe('chase');
+    expect(mob.vx).toBeLessThan(0);
+  });
+
+  it('backs away, strafes, and shoots while returning to bow range', () => {
+    const { spawn, mgr, tick } = setup();
+    const mob = spawn('skeleton', pos(3));
+    const shoot = vi.spyOn(mgr.combat, 'shoot');
+    tick(0.05);
+    expect(mob.vx).toBeGreaterThan(0);
+    expect(mob.vz).not.toBe(0);
+    expect(shoot).not.toHaveBeenCalled();
+    for (let i = 0; i < 50; i++) tick(0.05);
+    expect(Math.hypot(mob.x, mob.z)).toBeGreaterThanOrEqual(7);
+    expect(Math.hypot(mob.x, mob.z)).toBeLessThanOrEqual(13);
+    expect(shoot).toHaveBeenCalled();
+    mob.x = 16;
+    tick(0.05);
+    expect(mob.vx).toBeLessThan(0);
+  });
+});
+
+describe('mob reactions and animal behaviour', () => {
+  it('flashes, takes water damage and immediately teleports to a dry landing', () => {
+    const { spawn, world, tick } = setup('end');
+    const mob = spawn('enderman', pos(0.5, -2.5));
+    world.setBlock(0, 10, -3, B.WATER);
+    tick(0.05);
+    expect(mob.hp).toBe(38);
+    expect(mob.hurtFlashTimer).toBeGreaterThan(0);
+    expect(Math.hypot(mob.x - 0.5, mob.z + 2.5)).toBeGreaterThan(2);
+    expect(world.getBlock(Math.floor(mob.x), mob.y, Math.floor(mob.z))).toBe(B.AIR);
+  });
+  it('dodges the player arrow before impact while remaining vulnerable to a sword', () => {
+    const { spawn, mgr, tick, player } = setup('end');
+    const mob = spawn('enderman', pos(0, -4));
+    const eye = pos(0, 0, 11.62);
+    mgr.combat.fireArrow(eye, forward, 8);
+    tick(0.05);
+    expect(Math.hypot(mob.x, mob.z + 4)).toBeLessThan(0.1);
+    tick(0.1);
+    expect(Math.hypot(mob.x, mob.z + 4)).toBeGreaterThan(2);
+    expect(mob.hp).toBe(40);
+    Object.assign(player, pos(mob.x, mob.z + 2));
+    mgr.combat.performMeleeAttack(pos(player.x, player.z, 11.62), forward, 'iron_sword');
+    expect(mob.hp).toBeLessThan(40);
+  });
+  it.each([B.SOUL_LANTERN, B.SOUL_SAND])('makes an angry piglin retreat from %i', (id) => {
+    const { spawn, player, world, tick } = setup('nether');
+    player.equipment.helmet = null;
+    const piglin = spawn('piglin', pos(4.5, 0.5), { variant: 'melee' });
+    world.setBlock(2, 10, 0, id);
+    tick(0.05);
+    expect(piglin.aiState).toBe('flee');
+    expect(piglin.vx).toBeGreaterThan(0);
+    world.setBlock(2, 10, 0, B.AIR);
+    tick(0.3);
+    expect(piglin.aiState).toBe('angry');
+    expect(piglin.vx).toBeLessThan(0);
+  });
+  it('walks to visible gold, picks up one ingot and throws one reward', () => {
+    const { mgr, bus, spawn, drops, world, tick } = setup('nether');
+    const piglin = spawn('piglin', pos(3.5, 0.5));
+    const rewarded = vi.fn();
+    bus.on('piglin:bartered', rewarded);
+    mgr.drops.spawn('gold_ingot', 1, pos(10.5, 0.5, 10.2), 'nether', { x: 0, y: 0, z: 0 });
+    for (const y of [10, 11]) world.setBlock(6, y, 0, B.STONE);
+    tick(0);
+    expect(piglin.aiState).toBe('neutral');
+    for (const y of [10, 11]) world.setBlock(6, y, 0, B.AIR);
+    tick(0.05);
+    expect(piglin.aiState).toBe('seek_gold');
+    expect(piglin.vx).toBeGreaterThan(0);
+    expect(drops('gold_ingot')).toBe(1);
+    for (let i = 0; i < 45; i++) tick(0.05);
+    expect(piglin.aiState).toBe('bartering');
+    expect(drops('gold_ingot')).toBe(0);
+    for (let i = 0; i < 51; i++) tick(0.05);
+    expect(rewarded).toHaveBeenCalledTimes(1);
+  });
+  it('lands on lava, jumps again and ignores fall damage', () => {
+    const { spawn, mgr, tick, world } = setup('nether');
+    const cube = spawn('magma_cube', pos(3, 0, 22));
+    world.setBlock(3, 9, 0, B.LAVA);
+    mgr.damageMob(cube, 30, 'fall');
+    tick(1.3);
+    expect(cube.y).toBe(10);
+    tick(0.05);
+    expect(cube.vy).toBeGreaterThan(0);
+    expect(cube.hp).toBe(cube.maxHp);
+  });
+  it('uses grass only after grazing and cancels when the grass disappears', () => {
+    const { world, spawn, tick } = setup();
+    const sheep = spawn('sheep', pos(3, 0), { hasWool: false }) as PassiveAnimal;
+    tick(0.5, false);
+    expect(sheep.aiState).toBe('eating');
+    expect(sheep.hasWool).toBe(false);
+    expect(world.getBlock(3, 9, 0)).toBe(B.GRASS);
+    world.setBlock(3, 9, 0, B.DIRT);
+    tick(0, false);
+    expect(sheep.hasWool).toBe(false);
+    world.setBlock(3, 9, 0, B.GRASS);
+    tick(1.3, false);
+    expect(sheep.hasWool).toBe(false);
+    tick(0.4, false);
+    expect(sheep.hasWool).toBe(true);
+    expect(world.getBlock(3, 9, 0)).toBe(B.DIRT);
+  });
+  it('caps chicken descent on every physics step and lays eggs or feathers', () => {
+    const { spawn, tick, drops } = setup();
+    const bird = spawn('chicken', pos(0, 0, 24));
+    bird.vy = -10;
+    tick(1);
+    expect(bird.vy).toBeCloseTo(-2.4);
+    expect(bird.y).toBeCloseTo(21.6);
+    for (let i = 0; i < 151; i++) tick(1);
+    expect(drops('egg') + drops('feather')).toBeGreaterThanOrEqual(1);
+  });
+  it('chases a villager without hurting them when the player is far away', () => {
+    const { spawn, tick } = setup();
+    const zombie = spawn('zombie', pos(30));
+    const villager = spawn('villager', pos(37));
+    tick(0.05);
+    expect(zombie.vx).toBeGreaterThan(0);
+    expect(villager.aiState).toBe('flee');
+    for (let i = 0; i < 80; i++) tick(0.05);
+    expect(villager.hp).toBe(20);
+  });
+  it.each(['zombie', 'creeper'])('runs home at night or when a %s approaches by day', (type) => {
+    const { spawn, tick } = setup();
+    const villager = spawn('villager', pos(2));
+    villager.x = 7;
+    tick(0.05);
+    expect(villager.aiState).toBe('flee');
+    expect(villager.vx).toBeLessThan(0);
+    tick(0.05, false);
+    expect(villager.aiState).toBe('idle');
+    spawn(type, pos(13));
+    tick(0.05, false);
+    expect(villager.aiState).toBe('flee');
+    expect(villager.vx).toBeLessThan(0);
+  });
+});
+
+it('uses the light threshold for every member of a new chunk pack', () => {
+  const { mgr, blocks } = setup();
+  const biomes = new BiomeRegistry();
+  biomes.autoDiscover(blocks, mgr.items);
+  const flat = new BiomeRegistry();
+  flat.register({
+    ...biomes.get('plains_sky')!,
+    computeHeight: () => 60,
+    populateChunk: undefined,
+    spawns: [{ mobType: 'zombie', minPack: 1, maxPack: 2, maxPerArea: 4, weight: 1 }]
+  });
+  const spawnPack = vi.fn();
+  const world = new ChunkManager({
+    biomes: flat,
+    blocks,
+    mobs: { timeOfDay: () => 'night', difficulty: () => 'normal', countNearby: () => 0, spawnPack }
+  });
+  const light = vi.spyOn(world, 'getLight').mockReturnValue({ sky: 15, block: 8, combined: 15 });
+  world.ensureChunk(0, 0);
+  expect(light).toHaveBeenCalled();
+  expect(spawnPack).not.toHaveBeenCalled();
+  light.mockReturnValue({ sky: 15, block: 7, combined: 15 });
+  world.ensureChunk(1, 0);
+  expect(spawnPack).toHaveBeenCalled();
+  world.dispose();
+});
+
+it.each([B.WATER, B.OAK_LEAVES])('keeps sheltered undead safe beneath or inside block %i', (id) => {
+  const { world, spawn, tick } = setup();
+  const mobs = [spawn('zombie', pos(-4.5, 0.5)), spawn('skeleton', pos(4.5, 0.5))];
+  for (const m of mobs) world.setBlock(Math.floor(m.x), id === B.WATER ? 10 : 13, 0, id);
+  for (let i = 0; i < 130; i++) tick(0.05, false);
+  for (const m of mobs) {
+    expect(m.hp).toBe(20);
+    expect(m.isBurning).toBe(false);
+  }
+});
+
+it('escapes into nearby water and resumes pursuit after sunset', () => {
+  const { world, spawn, tick } = setup();
+  const zombie = spawn('zombie', pos(3.5, 0.5));
+  world.setBlock(5, 10, 0, B.WATER);
+  for (let i = 0; i < 20; i++) tick(0.05, false);
+  expect(Math.floor(zombie.x)).toBe(5);
+  expect(zombie.isBurning).toBe(false);
+  tick(0.05);
+  expect(zombie.vx).toBeLessThan(0);
+});
+
+it('sends villagers through their oak doorway and back to safety at night', () => {
+  const { world, spawn, tick } = setup();
+  for (let x = 2; x <= 6; x++) {
+    world.setBlock(x, 10, 2, x === 4 ? B.OAK_DOOR_BOTTOM : B.OAK_PLANKS);
+    world.setBlock(x, 11, 2, x === 4 ? B.OAK_DOOR_TOP : B.OAK_PLANKS);
+  }
+  const resident = spawn('villager', pos(6.5, 6.5), { homeX: 4.5, homeZ: 0.5 });
+  for (let i = 0; i < 60; i++) tick(0.05);
+  expect(Math.hypot(resident.x - 4.5, resident.z - 0.5)).toBeLessThan(0.25);
+});

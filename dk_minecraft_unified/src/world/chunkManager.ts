@@ -24,6 +24,7 @@ import { ValueNoise2D, ValueNoise3D, mulberry32, hash2i } from '../core/noise';
 import { BlockRegistry } from '../core/registries';
 import type { TextureAtlasBuilder } from '../textures/atlasBuilder';
 import { BiomeRegistry, DimensionRegistry } from './biomeRegistry';
+import { canSpawnNightMonster, isNightMonster } from './nightSpawning';
 import { Chunk } from './chunk';
 import { LightEngine } from './lightEngine';
 import { ChunkMesher } from './chunkMesher';
@@ -34,6 +35,8 @@ type Decoration = { writes: Map<string, Map<number, Write>>; markers: WorldMarke
 type Terrain = { blocks: Uint16Array; heights: Int16Array; biomes: Set<BiomeDefinition> };
 /** The entity layer owns live counts and creates the pack. Called once per loaded chunk. */
 export interface SpawnAdapter {
+  /** GameApp rolls these near the player on a timer instead of once per streamed chunk. */
+  deferNightSpawns?: boolean;
   timeOfDay: () => 'day' | 'night';
   difficulty: () => Difficulty;
   countNearby: (mobType: string, position: Vec3, dimension: DimensionId) => number;
@@ -178,7 +181,11 @@ export class ChunkManager implements WorldAccess {
         (r) =>
           r.weight > 0 &&
           (!r.timeOfDay || r.timeOfDay === 'any' || r.timeOfDay === time) &&
-          rank[difficulty] >= rank[r.minDifficulty ?? 'peaceful']
+          rank[difficulty] >= rank[r.minDifficulty ?? 'peaceful'] &&
+          (!isNightMonster(r.mobType) ||
+            (!adapter.deferNightSpawns &&
+              difficulty !== 'peaceful' &&
+              canSpawnNightMonster(this, this.blocks, point, time === 'night')))
       );
       let draw = random() * rules.reduce((n, r) => n + r.weight, 0);
       const rule = rules.find((r) => (draw -= r.weight) < 0);
@@ -187,7 +194,13 @@ export class ChunkManager implements WorldAccess {
       if (available < rule.minPack) continue;
       const count =
         rule.minPack + Math.floor(random() * (Math.min(available, rule.maxPack) - rule.minPack + 1));
-      adapter.spawnPack(rule, count, point, this.dimension);
+      if (isNightMonster(rule.mobType)) {
+        for (let i = 0; i < count; i++) {
+          const p = { ...point, x: point.x + (i % 2), z: point.z + Math.floor(i / 2) };
+          if (canSpawnNightMonster(this, this.blocks, p, time === 'night'))
+            adapter.spawnPack(rule, 1, p, this.dimension);
+        }
+      } else adapter.spawnPack(rule, count, point, this.dimension);
       return;
     }
   }
@@ -450,6 +463,8 @@ export class ChunkManager implements WorldAccess {
   getLight(x: number, y: number, z: number) {
     const c = this.getChunk(sector(x), sector(z)),
       i = local(x, Math.floor(y), z);
+    // Spawning and a freshly placed torch can both precede the next mesh rebuild.
+    if (c?.lightDirty) this.light.computeChunkLighting(c, this, this.blocks, this.hasSkyLight);
     const sky = c?.skyLight[i] ?? (y >= 0 && this.hasSkyLight ? 15 : 0),
       block = c?.blockLight[i] ?? 0;
     return { sky, block, combined: Math.max(sky, block) };
