@@ -514,6 +514,8 @@ export interface PlayerState {
   isSneaking: boolean;
   rocketBoostTimer: number;
   hurtCooldown: number;
+  regenTimer?: number;
+  rocketFlight?: boolean;
   dimension: DimensionId;
   spawnPoint: { dimension: DimensionId; x: number; y: number; z: number };
   gameMode: GameMode;
@@ -623,6 +625,8 @@ export interface WorldSaveSnapshot {
   furnaces: Record<string, FurnaceState>;
   dragonDefeated: boolean;
   starSeedsCollected: string[];
+  completedQuests?: string[];
+  questProgress?: { id: string; count: number };
 }
 
 export type SoundKind =
@@ -661,14 +665,17 @@ export type SoundKind =
   | 'note';
 
 export interface GameEventMap {
-  'block:broken': { x: number; y: number; z: number; blockId: BlockId; dimension: DimensionId; byPlayer: boolean };
+  'block:broken': { x: number; y: number; z: number; blockId: BlockId; dimension: DimensionId; byPlayer: boolean; meta?: number };
   'block:placed': { x: number; y: number; z: number; blockId: BlockId; meta: number; dimension: DimensionId };
   'block:interact': { x: number; y: number; z: number; blockId: BlockId; dimension: DimensionId };
   'item:spawn_drop': { itemId: ItemId; count: number; x: number; y: number; z: number; dimension: DimensionId };
-  'item:picked': { itemId: ItemId; count: number };
+  'item:picked': { itemId: ItemId; count: number; source?: 'villager' | 'sheep' | 'marker' | 'drop' };
+  'ring:passed': { rocket: boolean };
+  'bell:rung': Vec3 & { dimension: DimensionId };
+  'device:activated': Vec3 & { dimension: DimensionId; noteIndex?: number };
   'item:crafted': { recipeId: string; itemId: ItemId; count: number };
-  'item:smelted': { itemId: ItemId; count: number };
-  'mob:killed': { mobType: MobTypeId; x: number; y: number; z: number; dimension: DimensionId };
+  'item:smelted': { itemId: ItemId; count: number; dimension?: DimensionId };
+  'mob:killed': { byPlayer?: boolean; mobType: MobTypeId; x: number; y: number; z: number; dimension: DimensionId };
   'mob:damaged': { mobType: MobTypeId; amount: number; remainingHp: number };
   'piglin:aggro': { count: number; reason: 'attack' | 'gold_mine' | 'no_gold_armor' };
   'piglin:bartered': { rewardItem: ItemId; count: number };
@@ -680,7 +687,7 @@ export interface GameEventMap {
   'player:damaged': { amount: number; source: string };
   'player:slept': { dayNumber: number };
   'villager:open_trade': { profession: TradeOffer['profession']; entityId: string };
-  'ui:open_modal': { modal: 'crafting' | 'furnace' | 'chest' | 'trade' | 'inventory' | 'biomes' | 'settings'; key?: string; profession?: TradeOffer['profession'] };
+  'ui:open_modal': { modal: 'crafting' | 'furnace' | 'chest' | 'trade' | 'inventory' | 'biomes' | 'settings' | 'guide'; key?: string; profession?: TradeOffer['profession'] };
   'badge:unlocked': { key: string; title: string; desc: string };
   'codex:unlocked': { key: string };
   'toast:show': { text: string; tone?: 'info' | 'success' | 'warn' | 'epic' };

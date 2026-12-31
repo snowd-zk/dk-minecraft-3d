@@ -39,6 +39,7 @@ export class RedstoneSystem {
     if (w.getBlock(x, y, z) !== B.LEVER) return false;
     const m = w.getMeta(x, y, z) ^ 4;
     w.setMeta(x, y, z, m);
+    this.bus?.emit('device:activated', { x, y, z, dimension: w.dimension });
     if (m & 4) this.bus?.emit('sound:play', { kind: 'redstone' });
     this.recomputeAround(w, blocks, x, y, z);
     return true;
@@ -90,6 +91,7 @@ export class RedstoneSystem {
       this.pressed.set(key, p);
       if (w.getMeta(...p)) continue;
       w.setMeta(...p, 1);
+      this.bus?.emit('device:activated', { x: p[0], y: p[1], z: p[2], dimension: w.dimension });
       dirty.push(p);
       this.bus?.emit('sound:play', { kind: 'redstone' });
     }
@@ -99,6 +101,7 @@ export class RedstoneSystem {
     if (w.getBlock(x, y, z) !== B.NOTE_BLOCK) return false;
     const m = w.getMeta(x, y, z);
     w.setMeta(x, y, z, (m & 8) | ((m + 1) & 7));
+    this.bus?.emit('device:activated', { x, y, z, dimension: w.dimension, noteIndex: m & 7 });
     this.bus?.emit('sound:play', { kind: 'note', noteIndex: m & 7 });
     this.bus?.emit('codex:unlocked', { key: 'note_block' });
     return true;

@@ -172,7 +172,12 @@ export abstract class BaseMob implements MobEntity {
     if (!this.alive) {
       this.mesh.visible = false;
       this.died(ctx);
-      ctx.eventBus.emit('mob:killed', { mobType: this.type, ...above(this, 0), dimension: this.dimension });
+      ctx.eventBus.emit('mob:killed', {
+        mobType: this.type,
+        ...above(this, 0),
+        dimension: this.dimension,
+        byPlayer: ctx.source === 'player' || ctx.source === 'arrow'
+      });
     }
   }
   protected drop(ctx: MobUpdateContext, id: string, count = 1, velocity?: Vec3) {

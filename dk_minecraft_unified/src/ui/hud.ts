@@ -37,7 +37,8 @@ export function showTitle(
   c: GameContent,
   worlds: WorldSaveSnapshot[],
   start: (o: StartOptions, save?: WorldSaveSnapshot) => void,
-  del: (id: string) => Promise<void>
+  del: (ids: string[]) => Promise<void>,
+  savedTab = false
 ) {
   root.hidden = false;
   const dims = c.dimensions.listAll();
@@ -55,10 +56,32 @@ export function showTitle(
  <div class="pair"><label>게임 모드<select id="mode">${options(modes, 'survival')}</select></label><label>난이도<select id="difficulty">${options(difficulties, 'easy')}</select></label></div>
  <div class="pair"><label>월드 이름<input id="name" maxlength="28" placeholder="DK의 모험 ${worlds.length + 1}"></label><label>시드<input id="seed" type="number" min="-2147483648" max="2147483647" placeholder="무작위"></label></div>
  <button class="primary">모험 시작　▶</button></form>
- <div class="saves" hidden>${worlds.map((s, i) => `<div class="save"><button data-load="${i}">${esc(s.name)}<small>${esc(c.dimensions.get(s.player.dimension)?.name ?? '')} · ${s.dayNumber}일째 · 시드 ${s.seed} · ${new Date(s.updatedAt).toLocaleString('ko-KR')}</small></button><button data-del="${i}">삭제</button></div>`).join('') || '<p>저장한 월드가 없다.</p>'}</div></div>
+ <div class="saves" hidden>
+ ${
+   worlds.length
+     ? `<div class="save-tools">
+ <label><input type="checkbox" id="select-all">전체 선택</label>
+ <button data-batch="selected" disabled>선택 삭제 (0)</button>
+ <button data-batch="all">전체 삭제</button></div>`
+     : ''
+ }
+ ${worlds.map((s, i) => `<div class="save"><label><input type="checkbox" data-check="${i}" aria-label="${esc(s.name)} 선택"></label><button data-load="${i}">${esc(s.name)}<small>${esc(c.dimensions.get(s.player.dimension)?.name ?? '')} · ${s.dayNumber}일째 · 시드 ${s.seed} · ${new Date(s.updatedAt).toLocaleString('ko-KR')}</small></button><button data-del="${i}">삭제</button></div>`).join('') || '<p>저장한 월드가 없다.</p>'}</div></div>
  <div class="footnote">${dims.length}개 차원　·　${c.biomes.listAll().length}개 바이옴　·　15초마다 자동 저장</div></section>`;
   let dimension = dims[0].id;
   const form = root.querySelector('form')!;
+  const checks = [...root.querySelectorAll<HTMLInputElement>('[data-check]')];
+  const selected = () => checks.filter((c) => c.checked).map((c) => worlds[Number(c.dataset.check)]);
+  const all = root.querySelector<HTMLInputElement>('#select-all');
+  const remove = root.querySelector<HTMLButtonElement>('[data-batch="selected"]');
+  root.onchange = (e) => {
+    if (!all || !remove) return;
+    if (e.target === all) checks.forEach((c) => (c.checked = all.checked));
+    const n = selected().length;
+    all.checked = n === worlds.length;
+    all.indeterminate = n > 0 && !all.checked;
+    remove.disabled = n === 0;
+    remove.textContent = '선택 삭제 (' + n + ')';
+  };
   const value = (k: string) => root.querySelector<HTMLInputElement>('#' + k)!.value;
   const play = (save?: WorldSaveSnapshot) =>
     start(
@@ -75,28 +98,41 @@ export function showTitle(
     e.preventDefault();
     play();
   };
+  const selectTab = (tab: string) => {
+    form.hidden = tab !== 'new';
+    root.querySelector<HTMLElement>('.saves')!.hidden = !form.hidden;
+    root
+      .querySelectorAll<HTMLElement>('[data-tab]')
+      .forEach((t) => t.classList.toggle('active', t.dataset.tab === tab));
+  };
   root.onclick = async (e) => {
+    if (root.inert) return;
     const b = (e.target as Element).closest('button');
     if (!b) return;
     const { tab, dim, load, del: index } = b.dataset;
-    if (tab) {
-      form.hidden = tab !== 'new';
-      root.querySelector<HTMLElement>('.saves')!.hidden = !form.hidden;
-      root.querySelectorAll('[data-tab]').forEach((t) => t.classList.toggle('active', t === b));
-    }
+    if (tab) selectTab(tab);
     if (dim) {
       dimension = dim;
       root.querySelectorAll('[data-dim]').forEach((t) => t.classList.toggle('active', t === b));
     }
     if (load !== undefined || b.classList.contains('resume')) play(worlds[Number(load ?? 0)]);
-    if (index !== undefined) {
-      const s = worlds[Number(index)];
-      if (confirm('「' + s.name + '」 월드를 삭제할까?')) {
-        b.disabled = true;
-        await del(s.slotId);
+    if (index !== undefined || b.dataset.batch) {
+      const targets =
+        index !== undefined ? [worlds[Number(index)]] : b.dataset.batch === 'all' ? worlds : selected();
+      const label =
+        targets.length === 1
+          ? '「' + targets[0].name + '」 월드'
+          : (b.dataset.batch === 'all' ? '전체' : '선택한') + ' 월드 ' + targets.length + '개';
+      if (!targets.length || !confirm(label + '를 삭제할까요? 삭제한 월드는 복구할 수 없습니다.')) return;
+      root.inert = true;
+      try {
+        await del(targets.map((s) => s.slotId));
+      } finally {
+        root.inert = false;
       }
     }
   };
+  if (savedTab) selectTab('saved');
 }
 const symbols = [
   ['#ff5857', 'M1 2h3v1h2V2h3v1h1v3H9v1H8v1H7v1H6v1H4V9H3V8H2V7H1V6H0V3h1Z'],
@@ -121,13 +157,17 @@ export class Hud {
   constructor(readonly root: HTMLElement) {
     root.innerHTML = `<nav id="quick">${[
       ['가방', 'E'],
-      ['바이옴 워프', 'B'],
+      ['<span>바이옴 </span>워프', 'B'],
       ['시점', 'V'],
+      ['가이드', 'G'],
       ['설정', 'Esc'],
       ['정보', 'F3']
     ]
       .map(([label, key]) => `<button data-key="${key}">${label}<kbd>${key}</kbd></button>`)
       .join('')}</nav>
+   <div id="quest-row"><button id="quest-pill" data-key="G"></button>
+   <button id="quest-fold" aria-controls="quest-pill" aria-expanded="true" aria-label="미션 접기">−</button>
+   <span id="regen-badge" hidden></span></div>
    <div id="boss" hidden></div><aside id="map"><canvas id="radar" width="128" height="128"></canvas><div id="location"></div></aside>
    <pre id="debug" hidden></pre><div id="cross"></div>
    <div id="mine-bar" role="progressbar" aria-label="채굴" hidden><i></i></div>
@@ -148,9 +188,17 @@ export class Hud {
     this.mineBar.setAttribute('aria-valuenow', String(percent));
     this.mineBar.style.setProperty('--mined', percent + '%');
   }
-  notify(text: string, badge = false) {
+  toggleQuest() {
+    const pill = this.read('quest-pill');
+    const button = this.read('quest-fold');
+    pill.hidden = !pill.hidden;
+    button.textContent = pill.hidden ? '★' : '−';
+    button.setAttribute('aria-expanded', String(!pill.hidden));
+    button.setAttribute('aria-label', pill.hidden ? '미션 펼치기' : '미션 접기');
+  }
+  notify(text: string, badge = false, success = false) {
     const box = document.createElement('div');
-    box.className = badge ? 'award' : 'toast';
+    box.className = badge ? 'award' : success ? 'quest-award' : 'toast';
     box.textContent = (badge ? '🏆  트로피 획득 · ' : '') + text;
     const el = this.read('messages');
     el.querySelector('.' + box.className)?.remove();
@@ -180,10 +228,21 @@ export class Hud {
       b = g.biome,
       dim = g.content.dimensions.get(p.dimension)!,
       boss = g.boss;
+    const { current, completed, total, count } = g.quests.getProgressSummary();
+    const pill = this.read('quest-pill');
+    const label = current
+      ? '★ ' + (completed + 1) + ' · ' + current.title + ' ' + count + '/' + current.goal
+      : '★ 모든 미션 완료 · ' + total + '/' + total;
+    if (pill.textContent !== label) pill.textContent = label;
+    const buff = this.read('regen-badge');
+    buff.hidden = !g.regenTimer;
+    const seconds = Math.ceil(g.regenTimer - 1e-8);
+    const badge = '황금 보호막·재생 ' + seconds + '초';
+    if (!buff.hidden && buff.textContent !== badge) buff.textContent = badge;
     const bar = this.read('boss');
     bar.hidden = !boss?.visible;
     if (boss?.visible)
-      bar.innerHTML = `${boss.title} · ${boss.subtitle}　${Math.ceil(boss.hp)} / ${boss.maxHp}<div class="track"><i style="width:${(100 * boss.hp) / boss.maxHp}%"></i></div>`;
+      bar.innerHTML = `${esc(boss.title)}${boss.subtitle ? ' · ' + esc(boss.subtitle) : ''}　${Math.ceil(boss.hp)} / ${boss.maxHp}<div class="track"><i style="width:${(100 * boss.hp) / boss.maxHp}%"></i></div>`;
     const hot = JSON.stringify([inv.selectedSlot, inv.hotbar]);
     if (hot !== this.hot) {
       this.hot = hot;

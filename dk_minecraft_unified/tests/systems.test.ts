@@ -1,3 +1,4 @@
+import { QUESTS, STORY_CHAPTERS, QuestSystem } from '../src/systems/questSystem';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { CORE_BLOCKS as B, type PlayerState, type WorldSaveSnapshot } from '../src/core/contracts';
 import { createEventBus } from '../src/core/eventBus';
@@ -832,4 +833,161 @@ it('rebuilds a broken seam before secondary edits even with a tiny frame budget'
   expect(canopy.dirty).toBe(true);
   world.dispose();
   atlas.dispose();
+});
+
+describe('story progression', () => {
+  it('completes 15 ordered quests once across five chapters and restores partial and final progress', () => {
+    const { bus, p, game, w, inv, rs, blocks } = make();
+    expect(STORY_CHAPTERS).toHaveLength(5);
+    expect(QUESTS).toHaveLength(15);
+    let quests = new QuestSystem(bus, p);
+    const celebrations: string[] = [];
+    let levels = 0;
+    bus.on('sound:play', (e) => {
+      if (e.kind === 'level_up') levels++;
+    });
+    bus.on('toast:show', (e) => {
+      if (e.tone === 'success') celebrations.push(e.text);
+    });
+    const at = { x: 2, y: 80, z: 2, dimension: 'overworld' };
+    const mine = (blockId: number, meta = 0, byPlayer = true) =>
+      bus.emit('block:broken', { ...at, blockId, meta, byPlayer });
+    const place = () => bus.emit('block:placed', { ...at, blockId: B.CRAFTING_TABLE, meta: 0 });
+    const resume = () => {
+      const save = structuredClone(quests.snapshot());
+      quests.dispose();
+      quests = new QuestSystem(bus, p, save);
+    };
+    place();
+    mine(B.OAK_LOG, 0, false);
+    mine(B.OAK_LOG);
+    mine(B.BIRCH_LOG);
+    resume();
+    expect(quests.getProgressSummary()).toMatchObject({ completed: 0, count: 2 });
+    mine(B.BIRCH_LOG);
+    expect(quests.getCurrentQuest()?.id).toBe('table');
+    place();
+    bus.emit('item:picked', { itemId: 'wool_white', count: 3, source: 'drop' });
+    expect(quests.getCurrentQuest()?.id).toBe('wool');
+    bus.emit('item:picked', { itemId: 'wool_white', count: 3, source: 'sheep' });
+    bus.emit('player:slept', { dayNumber: 2 });
+    const bed = { itemId: 'bed_item', recipeId: 'bed_item', count: 1 };
+    bus.emit('item:crafted', bed);
+    resume();
+    bus.emit('item:crafted', bed);
+    expect(quests.getProgressSummary()).toMatchObject({ completed: 3, count: 1 });
+    bus.emit('player:slept', { dayNumber: 3 });
+    for (const ore of [B.COAL_ORE, B.GOLD_ORE, B.DIAMOND_ORE]) mine(ore);
+    const f = game.smelting.getOrCreateFurnace('overworld:3,80,4');
+    f.input = { itemId: 'sand', count: 1 };
+    f.fuel = { itemId: 'coal', count: 1 };
+    game.smelting.update(10);
+    mine(B.WHEAT_CROP, 2);
+    expect(quests.getCurrentQuest()?.id).toBe('farm');
+    mine(B.CARROT_CROP, 3);
+    inv.addItem('wheat', 3);
+    expect(new TradingSystem(bus).executeTrade('farmer_wheat_emerald', inv)).toBe(true);
+    bus.emit('ring:passed', { rocket: false });
+    expect(quests.getCurrentQuest()?.id).toBe('ring');
+    bus.emit('ring:passed', { rocket: true });
+    w.setBlock(2, 80, 2, B.LEVER);
+    rs.toggleLever(w, blocks, 2, 80, 2);
+    w.setBlock(5, 80, 2, B.PRESSURE_PLATE);
+    for (let i = 0; i < 4; i++) rs.updatePressurePlates(w, blocks, [{ x: 5, y: 80, z: 2 }]);
+    expect(quests.getProgressSummary().count).toBe(2);
+    w.setBlock(9, 80, 2, B.NOTE_BLOCK);
+    rs.playNote(w, 9, 80, 2);
+    p.dimension = 'nether';
+    bus.emit('dimension:changed', { from: 'overworld', to: 'nether' });
+    bus.emit('piglin:bartered', { rewardItem: 'obsidian', count: 2 });
+    const nether = { ...at, dimension: 'nether' };
+    bus.emit('mob:killed', { ...nether, mobType: 'piglin', byPlayer: false });
+    for (const mobType of ['piglin', 'magma_cube', 'magma_cube'])
+      bus.emit('mob:killed', { ...nether, mobType });
+    bus.emit('item:picked', { itemId: 'star_seed', count: 1, source: 'drop' });
+    expect(quests.getCurrentQuest()?.id).toBe('seed');
+    bus.emit('item:picked', { itemId: 'star_seed', count: 1, source: 'marker' });
+    p.dimension = 'end';
+    const crystal = { ...at, mobType: 'end_crystal', dimension: 'end' };
+    bus.emit('mob:killed', { ...crystal, x: 200 });
+    bus.emit('dragon:defeated', at);
+    expect(quests.getProgressSummary()).toMatchObject({ completed: 14, count: 0 });
+    bus.emit('mob:killed', crystal);
+    bus.emit('mob:killed', crystal);
+    resume();
+    expect(quests.getProgressSummary().count).toBe(1);
+    bus.emit('dragon:defeated', at);
+    resume();
+    bus.emit('dragon:defeated', at);
+    expect(quests.getCurrentQuest()).toBeUndefined();
+    expect(quests.getProgressSummary()).toMatchObject({
+      completed: 15,
+      percent: 100,
+      completedQuests: QUESTS.map((q) => q.id)
+    });
+    expect(p.xp).toBe(QUESTS.reduce((sum, q) => sum + q.xp, 0));
+    expect(celebrations).toHaveLength(15);
+    expect(levels).toBe(15);
+  });
+  it('accepts a birth instead of a mature crop', () => {
+    const { p, bus } = make();
+    const quests = new QuestSystem(bus, p, { completedQuests: QUESTS.slice(0, 6).map((q) => q.id) });
+    bus.emit('codex:unlocked', { key: 'baby_animal' });
+    expect(quests.getCurrentQuest()?.id).toBe('trade');
+  });
+});
+
+it.each(['memory', 'local', 'blocked'])(
+  'batch deletes selected slots and pending copies in %s mode',
+  async (mode) => {
+    const db = new WorldStorage(),
+      ls = fakeStorage();
+    vi.stubGlobal(
+      'indexedDB',
+      mode === 'blocked'
+        ? {
+            open: () => {
+              throw Error('blocked');
+            }
+          }
+        : undefined
+    );
+    vi.stubGlobal('localStorage', mode === 'memory' ? undefined : ls);
+    for (const id of ['one', 'two', 'three']) {
+      await db.saveWorld(snapshot(id, 1));
+      globalThis.localStorage?.setItem('dk.pending.' + id, id);
+    }
+    await db.deleteWorlds([]);
+    expect(await db.listWorlds()).toHaveLength(3);
+    await db.deleteWorlds(['one', 'three', 'one', 'absent']);
+    expect(await db.loadWorld('one')).toBeNull();
+    expect((await db.listWorlds()).map((s) => s.slotId)).toEqual(['two']);
+    expect(ls.getItem('dk.pending.one')).toBeNull();
+    expect(ls.getItem('dk.pending.three')).toBeNull();
+    if (mode !== 'memory') expect(ls.getItem('dk.pending.two')).toBe('two');
+    await db.deleteWorld('two');
+    expect(ls.getItem('dk.pending.two')).toBeNull();
+  }
+);
+
+it('recovers valid pending worlds independently of malformed, mismatched and stale entries', async () => {
+  const ls = fakeStorage();
+  vi.stubGlobal('localStorage', ls);
+  vi.stubGlobal('indexedDB', undefined);
+  const db = new WorldStorage();
+  await db.saveWorld(snapshot('original', 20));
+  ls.setItem('dk.pending.broken', '{');
+  ls.setItem('dk.pending.alias', JSON.stringify(snapshot('original', 90)));
+  ls.setItem('dk.pending.original', JSON.stringify(snapshot('original', 10)));
+  ls.setItem('dk.pending.valid', JSON.stringify(snapshot('valid', 30)));
+  await db.recoverPending();
+  expect((await db.listWorlds()).map((w) => [w.slotId, w.updatedAt])).toEqual([
+    ['valid', 30],
+    ['original', 20]
+  ]);
+  expect(ls.getItem('dk.pending.valid')).toBeNull();
+  expect(ls.getItem('dk.pending.original')).toBeNull();
+  await db.deleteWorlds(['valid', 'original']);
+  await db.recoverPending();
+  expect(await db.listWorlds()).toEqual([]);
 });

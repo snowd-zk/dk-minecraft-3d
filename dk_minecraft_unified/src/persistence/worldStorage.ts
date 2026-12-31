@@ -67,6 +67,36 @@ function readBackup(id: string): WorldSaveSnapshot | null | undefined {
   }
 }
 export class WorldStorage {
+  async recoverPending() {
+    let ls: Storage;
+    const keys: string[] = [];
+    try {
+      ls = globalThis.localStorage;
+      for (let i = 0; i < ls.length; i++) {
+        const key = ls.key(i);
+        if (key?.startsWith('dk.pending.')) keys.push(key);
+      }
+    } catch {
+      return;
+    }
+    for (const key of keys) {
+      try {
+        const raw = ls.getItem(key);
+        if (!raw) continue;
+        const saved: WorldSaveSnapshot = JSON.parse(raw);
+        if (
+          !saved?.slotId || 'dk.pending.' + saved.slotId !== key ||
+          !Number.isFinite(saved.updatedAt) || typeof saved.name !== 'string' ||
+          !saved.player?.dimension || !Array.isArray(saved.hotbar) || !Array.isArray(saved.inventory)
+        ) continue;
+        const old = await this.loadWorld(saved.slotId);
+        if (!old || old.updatedAt < saved.updatedAt) await this.saveWorld(saved);
+        if (ls.getItem(key) === raw) ls.removeItem(key);
+      } catch {
+        // An interrupted write must not prevent recovery of other slots.
+      }
+    }
+  }
   async saveWorld(snapshot: WorldSaveSnapshot) {
     const copy = structuredClone(snapshot);
     try {
@@ -110,21 +140,36 @@ export class WorldStorage {
     }
     return Array.from(slots.values()).sort((a, b) => b.updatedAt - a.updatedAt);
   }
-  async deleteWorld(slotId: string) {
+  deleteWorld(slotId: string) {
+    return this.deleteWorlds([slotId]);
+  }
+  async deleteWorlds(slotIds: string[]) {
+    const ids = [...new Set(slotIds)];
+    if (!ids.length) return;
+    let tombstone = false;
     try {
-      await transaction('readwrite', (s) => s.delete(slotId));
-      clearBackup(slotId);
+      await transaction('readwrite', (s) => {
+        // Queue every request synchronously. The helper waits for the whole commit.
+        const first = s.delete(ids[0]);
+        for (let i = 1; i < ids.length; i++) s.delete(ids[i]);
+        return first;
+      });
     } catch {
-      // A tombstone also hides an older IDB copy after a temporary outage.
+      // Hide stale IndexedDB rows if the database is temporarily unavailable.
       try {
-        if (!globalThis.indexedDB) {
-          clearBackup(slotId);
-          return;
-        }
+        tombstone = !!globalThis.indexedDB;
       } catch {
-        /* Access to the IndexedDB getter itself can be blocked. */
+        tombstone = true;
       }
-      backup(slotId, null);
+    }
+    for (const id of ids) {
+      if (tombstone) backup(id, null);
+      else clearBackup(id);
+      try {
+        globalThis.localStorage.removeItem('dk.pending.' + id);
+      } catch {
+        /* Local storage is disabled. */
+      }
     }
   }
 }

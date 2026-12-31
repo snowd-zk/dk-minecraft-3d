@@ -406,6 +406,7 @@ export class FarmingAndInteractSystem {
         break;
       }
       case B.BELL:
+        this.bus.emit('bell:rung', { x: x + 0.5, y: y + 0.5, z: z + 0.5, dimension: w.dimension });
         this.bus.emit('sound:play', { kind: 'bell' });
         this.bus.emit('codex:unlocked', { key: 'village_bell' });
         break;

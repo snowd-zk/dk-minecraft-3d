@@ -34,6 +34,7 @@ interface Hooks {
   cameraObstacles?: () => THREE.Box3[];
   voidRescueY?: number;
 }
+const WORLD_UP = new THREE.Vector3(0, 1, 0);
 const clamp = THREE.MathUtils.clamp;
 // Leave a little room beyond the 0.68 m visibility recovery threshold.
 const minArm = 0.7;
@@ -138,6 +139,7 @@ export class PlayerController {
     p.onGround = false;
     p.isGliding = true;
     p.rocketBoostTimer = 1.5;
+    p.rocketFlight = true;
     p.vy = Math.max(5, p.vy);
     this.hooks.bus?.emit('sound:play', { kind: 'rocket' });
     return true;
@@ -258,6 +260,7 @@ export class PlayerController {
         }
     p.hurtCooldown = Math.max(0, p.hurtCooldown - dt);
     if (damage && p.hurtCooldown <= 0 && p.gameMode === 'survival') {
+      if ((p.regenTimer ?? 0) > 0) damage *= 0.5;
       p.hp = Math.max(0, p.hp - damage * 0.5);
       p.hurtCooldown = 0.5;
       this.hooks.bus?.emit('player:damaged', { amount: damage * 0.5, source });
@@ -335,9 +338,16 @@ export class PlayerController {
       this.move('z', (p.vz * dt) / steps);
       this.move('y', (p.vy * dt) / steps);
     }
-    if (p.y < (this.hooks.voidRescueY ?? this.world.voidRescueY ?? -5)) {
+    const rescueY = this.hooks.voidRescueY ?? this.world.voidRescueY ?? -5;
+    if (p.y < rescueY) {
       let ground = this.world.getSurfaceY(p.x, p.z);
-      if (ground < 0 && p.spawnPoint.dimension === this.world.dimension) {
+      if (ground + 1 < rescueY && p.spawnPoint.dimension !== this.world.dimension && this.hooks.bus) {
+        // The End has no ground between islands. Return to its default island
+        // instead of repeatedly launching from below the rescue threshold.
+        this.hooks.bus.emit('dimension:request_travel', { targetDimension: this.world.dimension });
+        return;
+      }
+      if ((ground < 0 || ground + 1 < rescueY) && p.spawnPoint.dimension === this.world.dimension) {
         p.x = p.spawnPoint.x;
         p.z = p.spawnPoint.z;
         ground = p.spawnPoint.y - 1;
@@ -372,6 +382,14 @@ export class PlayerController {
     const back = p.cameraMode === 'third_back';
     const right = new THREE.Vector3(Math.cos(p.yaw), 0, -Math.sin(p.yaw));
     const up = new THREE.Vector3().crossVectors(right, dir);
+    // The pitched up vector belongs only to the boom. At a pole the projected
+    // world up vanishes, so use the yaw axis to define the horizon there.
+    const lensUp = (forward: THREE.Vector3) => {
+      if (Math.abs(forward.y) <= 0.998) return WORLD_UP;
+      const horizontal = forward.clone().cross(WORLD_UP);
+      if (horizontal.lengthSq() < 1e-20) horizontal.copy(right).multiplyScalar(back ? 1 : -1);
+      return horizontal.normalize().cross(forward);
+    };
     const axis = dir.clone().multiplyScalar(back ? -1 : 1);
     const torso = new THREE.Vector3(p.x, p.y + pivotHeight(p), p.z);
     const obstacles = this.hooks.cameraObstacles?.() ?? [];
@@ -383,7 +401,7 @@ export class PlayerController {
     // it for the belt and touch controls. A negative depth cannot be fixed by FOV.
     const framing = (position: THREE.Vector3, sight: THREE.Vector3) => {
       const forward = sight.clone().normalize();
-      const horizontal = forward.clone().cross(up).normalize();
+      const horizontal = forward.clone().cross(lensUp(forward)).normalize();
       const vertical = horizontal.clone().cross(forward);
       const slope = (point: THREE.Vector3, margin: number) => {
         const delta = point.clone().sub(position);
@@ -418,7 +436,7 @@ export class PlayerController {
       let slope = framing(position, sight);
       // Damping can leave the torso behind the near plane even though the
       // destination is safe. Move out immediately when that improves framing.
-      if (slope > 1.5 && length < limit) {
+      if (slope > 1 && length < limit) {
         const end = eye.clone().addScaledVector(boom, limit);
         const endSlope = framing(end, target.clone().sub(end));
         if (endSlope < slope) {
@@ -469,6 +487,10 @@ export class PlayerController {
         if (preferred(c)) best = c;
         return;
       }
+      if ((c.slope <= 1) !== (best.slope <= 1)) {
+        if (c.slope <= 1) best = c;
+        return;
+      }
       // Avoid an extreme wide angle when a comparable, clearer view exists.
       const score = (v: typeof best) => v.limit / Math.max(1, v.slope);
       if (!best.bodyClear || score(c) > score(best) + 0.05) best = c;
@@ -480,7 +502,7 @@ export class PlayerController {
       // A long corridor sightline can hit a ledge the shorter eye ray misses.
       if (!preferred(best) && candidate.length > minArm) choose(probe(offset, minArm));
     };
-    if (back && focus && (!preferred(best) || best.limit < range)) {
+    if (back && focus && (!preferred(best) || best.limit < range || best.slope > 1)) {
       consider(shoulder(side * 0.45, lift + 0.12));
       consider(shoulder(0, lift + 0.26));
       consider(shoulder(-side, lift));
@@ -506,13 +528,21 @@ export class PlayerController {
     // Against a wall or under a low ceiling, try the free directions around
     // the head before allowing the boom to collapse into the helmet.
     for (const slope of [0.7, 1.1, 1.8, 3, 6]) {
-      if (preferred(best) && best.limit >= 1.5 && best.slope <= 1.5) break;
+      if (preferred(best) && best.limit >= 1.5 && best.slope <= 1) break;
       if (camera.aspect < 1) consider(shoulder(0, slope));
       consider(shoulder(slope, 0));
       consider(shoulder(-slope, 0));
       if (camera.aspect >= 1) consider(shoulder(0, slope));
     }
-    if (!preferred(best) || best.limit < 1.5 || best.slope > 1.5) tryCorridor();
+    if (!preferred(best) || best.limit < 1.5 || best.slope > 1) tryCorridor();
+    const tryBothEnds = () => {
+      for (const sign of [-1, 1]) {
+        for (const component of ['x', 'z'] as const) {
+          consider(shoulder(right[component] * sign, up[component] * sign, axis[component] * sign));
+        }
+      }
+    };
+    if (best.slope > 1) tryBothEnds();
 
     // At the end of a covered passage the only free side may be in front
     // of the player. Look back at the body if the aim point is behind the lens.
@@ -520,11 +550,7 @@ export class PlayerController {
       const original = target;
       const previous = best;
       target = center;
-      for (const sign of [-1, 1]) {
-        for (const component of ['x', 'z'] as const) {
-          consider(shoulder(right[component] * sign, up[component] * sign, axis[component] * sign));
-        }
-      }
+      tryBothEnds();
       if (!usable(best)) {
         best = previous;
         target = original;
@@ -542,7 +568,7 @@ export class PlayerController {
           slide.clear &&
           slide.bodyClear &&
           !slide.obscured &&
-          slide.slope <= Math.max(1.2, best.slope + 0.2) &&
+          slide.slope <= Math.max(1, best.slope) &&
           slide.length >= Math.min(minArm, best.length) &&
           slide.length >= best.length - 0.05 &&
           (!best.clearsHelmet || slide.clearsHelmet)
@@ -556,7 +582,7 @@ export class PlayerController {
     // With no interactable target, move the convergence point along the
     // eye ray instead of using a near-180° lens beside a wall. Never move
     // a real block or mob off the crosshair.
-    if (focus?.virtual && target === focus.point && best.slope > 1.25) {
+    if (focus?.virtual && target === focus.point && best.slope > 1) {
       const candidate = new THREE.Vector3();
       const sight = new THREE.Vector3();
       for (let distance = reach * 0.8; distance >= 0.5; distance *= 0.8) {
@@ -570,13 +596,13 @@ export class PlayerController {
           continue;
         target = candidate.clone();
         best.slope = slope;
-        if (slope <= 1.25) break;
+        if (slope <= 1) break;
       }
     }
     this.cameraOffset.copy(best.offset);
     this.arm = best.length;
     camera.position.copy(best.position);
-    camera.up.copy(up);
+    camera.up.copy(lensUp(target.clone().sub(camera.position).normalize()));
     camera.lookAt(target);
     camera.up.set(0, 1, 0);
     return Number.isFinite(best.slope) ? THREE.MathUtils.radToDeg(2 * Math.atan(best.slope)) : 72;
@@ -607,7 +633,9 @@ export class PlayerController {
       7,
       dt
     );
-    camera.fov = Math.max(camera.fov, minFov);
+    // Ease the last few degrees toward a 90° ceiling.
+    const bounded = minFov <= 86 ? minFov : 86 + 4 * Math.tanh((minFov - 86) / 4);
+    camera.fov = Math.max(camera.fov, bounded);
     camera.updateProjectionMatrix();
   }
   dispose() {

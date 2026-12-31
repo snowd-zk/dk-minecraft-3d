@@ -1,0 +1,170 @@
+import { CORE_BLOCKS as B, type EventBus, type PlayerState, type WorldSaveSnapshot } from '../core/contracts';
+
+export const STORY_CHAPTERS = [
+  {
+    title: '숲의 첫날',
+    dimension: 'overworld',
+    biomes: ['oak_birch_forest'],
+    story: '숲에서 낡은 별 지도를 발견한다. 첫날 밤을 보낼 작은 집을 짓고 지도를 펼친다.'
+  },
+  {
+    title: '광산과 평화 마을',
+    dimension: 'overworld',
+    biomes: ['mountain_cavern', 'village_farmland'],
+    story: '지도에 그려진 종탑을 찾아간다. 광산에서 도구를 마련하고 마을 사람들과 수확물을 나눈다.'
+  },
+  {
+    title: '하늘과 레드스톤 공학',
+    dimension: 'overworld',
+    biomes: ['plains_sky'],
+    story: '목수가 가리킨 황금 링을 따라 비행한다. 전망대에 돌아와 레드스톤으로 신호를 보낸다.'
+  },
+  {
+    title: '진홍빛 네더의 시련',
+    dimension: 'nether',
+    biomes: ['crimson_forest', 'emberland_depths'],
+    story: '신호에 답한 피글린에게 금을 건넨다. 불씨 등불 위에서 지도의 마지막 조각인 별 씨앗을 찾는다.'
+  },
+  {
+    title: '엔드의 전설',
+    dimension: 'end',
+    biomes: ['end_central_island'],
+    story: '별 씨앗이 비춘 본섬으로 향한다. 수정의 빛을 끊고 드래곤을 쓰러뜨려 고향으로 가는 문을 연다.'
+  }
+] as const;
+
+export const QUESTS = [
+  { id: 'logs', chapter: 1, title: '참나무·자작나무 원목 벌목', goal: 3, xp: 25 },
+  { id: 'table', chapter: 1, title: '3×3 작업대 설치', goal: 1, xp: 25 },
+  { id: 'wool', chapter: 1, title: '가위질·사냥으로 양털 수집', goal: 3, xp: 25 },
+  { id: 'bed', chapter: 1, title: '침대 제작 후 밤에 잠자기', goal: 2, xp: 40 },
+  { id: 'ore', chapter: 2, title: '석탄·철·금·다이아 광석 채굴', goal: 3, xp: 35 },
+  { id: 'smelt', chapter: 2, title: '화로 제련 완료', goal: 1, xp: 35 },
+  { id: 'farm', chapter: 2, title: '작물 수확 또는 아기 동물 탄생', goal: 1, xp: 40 },
+  { id: 'trade', chapter: 2, title: '주민과 에메랄드 거래', goal: 1, xp: 40 },
+  { id: 'ring', chapter: 3, title: '겉날개·로켓으로 황금 링 통과', goal: 1, xp: 60 },
+  { id: 'circuit', chapter: 3, title: '레버·압력판·소리 블록 작동', goal: 3, xp: 45 },
+  { id: 'nether', chapter: 4, title: '차원문·워프로 네더 도착', goal: 1, xp: 50 },
+  { id: 'barter', chapter: 4, title: '피글린과 금 주괴 교환', goal: 1, xp: 50 },
+  { id: 'hunt', chapter: 4, title: '마그마 큐브·피글린 토벌', goal: 3, xp: 65 },
+  { id: 'seed', chapter: 4, title: '불씨 지대 별 씨앗 수집', goal: 1, xp: 75 },
+  { id: 'dragon', chapter: 5, title: '본섬 수정 파괴 후 드래곤 토벌', goal: 2, xp: 100 }
+] as const;
+type QuestId = (typeof QUESTS)[number]['id'];
+const ores = new Set<number>([B.COAL_ORE, B.IRON_ORE, B.GOLD_ORE, B.DIAMOND_ORE]);
+
+export class QuestSystem {
+  private completed = new Set<QuestId>();
+  private count = 0;
+  private off: (() => void)[];
+  constructor(
+    private bus: EventBus,
+    private player: PlayerState,
+    save?: Pick<WorldSaveSnapshot, 'completedQuests' | 'questProgress'>
+  ) {
+    for (const q of QUESTS) if (save?.completedQuests?.includes(q.id)) this.completed.add(q.id);
+    const current = this.getCurrentQuest();
+    const partial = save?.questProgress;
+    if (
+      current &&
+      partial?.id === current.id &&
+      Number.isInteger(partial.count) &&
+      partial.count >= 0 &&
+      partial.count < current.goal
+    )
+      this.count = partial.count;
+    this.off = [
+      bus.on('block:broken', ({ byPlayer, blockId, dimension, meta }) => {
+        if (!byPlayer || dimension !== 'overworld') return;
+        if (blockId === B.OAK_LOG || blockId === B.BIRCH_LOG) this.advance('logs');
+        if (ores.has(blockId)) this.advance('ore');
+        if ((blockId === B.WHEAT_CROP || blockId === B.CARROT_CROP) && (meta ?? 0) >= 3) this.advance('farm');
+      }),
+      bus.on('block:placed', (e) => {
+        if (e.dimension === 'overworld' && e.blockId === B.CRAFTING_TABLE) this.advance('table');
+      }),
+      bus.on('item:picked', (e) => {
+        if (e.source === 'villager') this.advance('trade');
+        if (e.itemId === 'wool_white' && e.source === 'sheep') this.advance('wool', e.count);
+        if (e.itemId === 'star_seed' && e.source === 'marker') this.advance('seed');
+      }),
+      bus.on('item:crafted', (e) => {
+        if (e.itemId === 'bed_item' && !this.count) this.advance('bed');
+      }),
+      bus.on('player:slept', () => {
+        if (this.count === 1) this.advance('bed');
+      }),
+      bus.on('item:smelted', (e) => {
+        if (!e.dimension || e.dimension === 'overworld') this.advance('smelt');
+      }),
+      bus.on('codex:unlocked', (e) => {
+        if (e.key === 'baby_animal') this.advance('farm');
+      }),
+      bus.on('ring:passed', (e) => {
+        if (e.rocket) this.advance('ring');
+      }),
+      bus.on('device:activated', (e) => {
+        if (e.dimension === 'overworld') this.advance('circuit');
+      }),
+      bus.on('dimension:changed', (e) => {
+        if (e.to === 'nether') this.advance('nether');
+      }),
+      bus.on('piglin:bartered', () => this.advance('barter')),
+      bus.on('mob:killed', (e) => {
+        if (e.byPlayer === false) return;
+        if (e.dimension === 'nether' && (e.mobType === 'magma_cube' || e.mobType === 'piglin'))
+          this.advance('hunt');
+        if (
+          e.dimension === 'end' &&
+          e.mobType === 'end_crystal' &&
+          Math.hypot(e.x, e.z) <= 100 &&
+          !this.count
+        )
+          this.advance('dragon');
+      }),
+      bus.on('dragon:defeated', (e) => {
+        if (this.count === 1 && Math.hypot(e.x, e.z) <= 100) this.advance('dragon');
+      })
+    ];
+  }
+  private advance(id: QuestId, amount = 1) {
+    const q = this.getCurrentQuest();
+    if (!q || q.id !== id || STORY_CHAPTERS[q.chapter - 1].dimension !== this.player.dimension) return;
+    this.count += amount;
+    if (this.count < q.goal) return;
+    this.completed.add(id);
+    this.count = 0;
+    this.player.xp += q.xp;
+    this.player.level = Math.floor(this.player.xp / 100);
+    this.bus.emit('sound:play', { kind: 'level_up' });
+    this.bus.emit('toast:show', {
+      tone: 'success',
+      text: '★ 미션 완료 · ' + q.title + ' · +' + q.xp + ' XP'
+    });
+  }
+  getCurrentQuest() {
+    return QUESTS.find((q) => !this.completed.has(q.id));
+  }
+  getProgressSummary() {
+    const current = this.getCurrentQuest();
+    const completed = this.completed.size;
+    return {
+      current,
+      count: this.count,
+      completed,
+      total: QUESTS.length,
+      percent: Math.round((100 * completed) / QUESTS.length),
+      completedQuests: [...this.completed]
+    };
+  }
+  snapshot() {
+    const q = this.getCurrentQuest();
+    return {
+      completedQuests: [...this.completed],
+      questProgress: q ? { id: q.id, count: this.count } : undefined
+    };
+  }
+  dispose() {
+    this.off.forEach((unsubscribe) => unsubscribe());
+  }
+}

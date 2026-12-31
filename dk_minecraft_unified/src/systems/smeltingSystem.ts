@@ -100,7 +100,11 @@ export class SmeltingSystem {
       f.cookProgress = 0;
       if (--f.input.count === 0) f.input = null;
       f.output = { itemId: r.output, count: (f.output?.count ?? 0) + r.outputCount };
-      this.bus?.emit('item:smelted', { itemId: r.output, count: r.outputCount });
+      this.bus?.emit('item:smelted', {
+        itemId: r.output,
+        count: r.outputCount,
+        dimension: f.key.includes(':') ? f.key.split(':')[0] : undefined
+      });
     }
   }
 }

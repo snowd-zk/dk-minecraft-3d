@@ -290,13 +290,55 @@ h1 svg {
   overflow: auto;
   margin-top: 12px;
 }
+.save-tools,
+.save label,
+.save-tools label {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.save-tools {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--pane);
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding-bottom: 5px;
+}
+.save-tools button {
+  padding-inline: 8px;
+  color: #ffc3ab;
+}
+.saves label {
+  cursor: pointer;
+  min-height: 44px;
+  gap: 6px;
+}
+.saves input {
+  width: 22px;
+  min-height: 22px;
+  height: 22px;
+  margin: 0;
+  box-shadow: none;
+  cursor: pointer;
+}
+.save:has(input:checked),
+.save:has(input:checked) button[data-load] {
+  background: #354f34;
+  color: var(--lime);
+}
+.save:has(input:checked) {
+  outline: 2px solid var(--lime);
+  outline-offset: -2px;
+}
 .save {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
   gap: 5px;
   margin-top: 6px;
 }
-.save button:first-child {
+.save button[data-load] {
   text-align: left;
   overflow-wrap: anywhere;
 }
@@ -350,6 +392,7 @@ kbd {
 #flight,
 #held,
 .toast,
+.quest-award,
 .award {
   background: #101f29dc;
   border: 2px solid #0c171ec4;
@@ -374,7 +417,7 @@ kbd {
 }
 #debug {
   left: var(--left);
-  top: calc(var(--top) + 54px);
+  top: calc(var(--top) + 100px);
   text-align: left;
   font:
     600 13px/1.5 ui-monospace,
@@ -466,6 +509,7 @@ kbd {
   max-width: 65vw;
 }
 .toast,
+.quest-award,
 .award {
   margin: 4px auto;
   padding: 9px 16px;
@@ -767,7 +811,7 @@ article .primary {
     padding: 5px 7px;
   }
   #boss {
-    top: calc(var(--top) + 51px);
+    top: calc(var(--top) + 100px);
     width: min(320px, 46vw);
   }
   #messages {
@@ -854,7 +898,7 @@ article .primary {
     font-size: 11px;
   }
   #boss {
-    top: calc(var(--top) + 53px);
+    top: calc(var(--top) + 139px);
     left: var(--left);
     width: calc(100vw - 122px);
     transform: none;
@@ -862,11 +906,11 @@ article .primary {
     padding: 5px;
   }
   #messages {
-    top: calc(var(--top) + 148px);
+    top: calc(var(--top) + 190px);
     max-width: 95vw;
   }
   #debug {
-    top: calc(var(--top) + 104px);
+    top: calc(var(--top) + 190px);
     max-height: 170px;
     overflow: auto;
     pointer-events: auto;
@@ -992,23 +1036,24 @@ article .primary {
   padding: 5px 10px;
 }
 @media (max-width: 620px) {
-  #hud:has(#debug:not([hidden])) ~ #messages {
-    top: calc(var(--top) + 294px);
+  #hud:not([hidden]):has(#debug:not([hidden])) ~ #messages {
+    top: calc(var(--top) + var(--notice-offset, 294px));
   }
   #debug {
-    max-height: 182px;
+    max-height: 98px;
+    max-width: calc(100vw - var(--left) - var(--right));
+    white-space: pre-wrap;
     font-size: 10px;
     line-height: 1.32;
   }
-  #messages .toast,
-  #messages .award {
+  #messages :is(.toast, .award, .quest-award) {
     font-size: 12px;
     padding: 5px 10px;
   }
   #messages:has(.award) .toast {
     display: none;
   }
-  #hud:has(#debug:not([hidden])) #flight {
+  #flight {
     top: calc(50% - 58px);
   }
   #hint {
@@ -1023,14 +1068,310 @@ article .primary {
   #boss {
     top: var(--top);
     width: 270px;
-    left: 57%;
+    left: 60%;
   }
 }
 @media (max-width: 950px) and (min-width: 621px) {
   #debug {
-    top: calc(var(--top) + 55px);
+    top: calc(var(--top) + 100px);
     max-width: 24vw;
     white-space: pre-wrap;
     font-size: 11px;
+  }
+}
+
+#quest-row {
+  position: absolute;
+  top: calc(var(--top) + 49px);
+  left: var(--left);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 44vw;
+}
+#quest-row button,
+#regen-badge {
+  background: #14242fe8;
+  color: var(--gold);
+  font-size: 13px;
+  padding: 5px 9px;
+  white-space: nowrap;
+}
+#quest-pill {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#quest-fold {
+  flex: 0 0 44px;
+}
+#regen-badge {
+  border: 1px solid #e6b247;
+  border-radius: 4px;
+}
+.quest-award {
+  border-color: var(--lime);
+  color: var(--lime);
+}
+#messages:has(.quest-award) :is(.toast, .award) {
+  display: none;
+}
+.guide .tabs {
+  position: sticky;
+  top: -16px;
+  padding: 8px 0;
+  background: #192832;
+  z-index: 1;
+}
+.guide .cards {
+  align-items: start;
+}
+.guide h3 {
+  color: var(--gold);
+}
+button[data-act='craft-guide'] {
+  color: var(--gold);
+  margin-bottom: 10px;
+}
+.quest-summary,
+.guide-line,
+.fuels span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.quest-summary {
+  color: var(--lime);
+  margin-top: 12px;
+}
+.quest-summary progress {
+  min-width: 0;
+  flex: 1;
+  accent-color: var(--lime);
+}
+.guide-next {
+  padding: 9px 12px;
+  margin: 0 0 12px;
+  background: #344432;
+  color: var(--lime);
+  font-size: 14px;
+}
+.chapters {
+  display: grid;
+  gap: 12px;
+}
+.chapters h3 small {
+  display: inline;
+  margin-left: 6px;
+}
+.chapters ol {
+  padding: 0;
+  margin: 0 0 8px;
+}
+.chapters li {
+  display: grid;
+  grid-template-columns: 48px 1fr auto 62px;
+  gap: 8px;
+  align-items: center;
+  color: #c6d2da;
+  background: #1c2d38;
+  padding: 8px;
+  margin-bottom: 3px;
+}
+.chapters li b {
+  font-size: 13px;
+}
+.chapters .done b {
+  color: var(--lime);
+}
+.chapters .current {
+  color: #fff7c1;
+  background: #494434;
+  box-shadow: inset 3px 0 var(--gold);
+}
+.chapters em,
+.guide-line em {
+  margin-left: auto;
+  white-space: nowrap;
+}
+.guide canvas {
+  width: 32px;
+  height: 32px;
+}
+.guide-line {
+  border-top: 1px solid #ffffff1c;
+  padding-block: 6px;
+  font-size: 14px;
+}
+.fuels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 13px;
+}
+@media (min-width: 951px) {
+  #quick {
+    max-width: 44vw;
+  }
+  #quick button {
+    white-space: nowrap;
+    padding-inline: min(0.56vw, 10px);
+  }
+  #hud:not([hidden]) ~ #messages {
+    max-width: 42vw;
+  }
+}
+@media (min-width: 621px) and (max-width: 950px) {
+  #quest-row {
+    max-width: calc(100vw - 185px);
+  }
+  #hud:not([hidden]) ~ #messages {
+    top: calc(var(--top) + 165px);
+    max-width: 46vw;
+  }
+}
+@media (max-width: 620px) {
+  #quick,
+  #quest-row {
+    width: calc(100vw - var(--left) - var(--right) - 94px);
+    max-width: none;
+    gap: 2px;
+  }
+  #quick button {
+    flex: 1;
+    min-width: 0;
+    padding-inline: 1px;
+    font-size: 12px;
+  }
+  #quick button[data-key='B'] span {
+    display: none;
+  }
+  #quest-row {
+    flex-wrap: wrap;
+  }
+  #quest-row #quest-pill {
+    flex: 1 1 calc(100% - 46px);
+    padding-inline: 4px;
+    font-size: 12px;
+  }
+  #regen-badge {
+    font-size: 12px;
+  }
+  .guide .tabs {
+    top: -10px;
+    grid-auto-flow: row;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px;
+  }
+  .guide .tabs button,
+  .save-tools,
+  .save-tools button {
+    font-size: 13px;
+    padding-inline: 3px;
+  }
+  .guide article {
+    padding: 8px;
+  }
+  .chapters li {
+    grid-template-columns: 40px 1fr auto 51px;
+    gap: 5px;
+    font-size: 13px;
+    padding: 7px;
+  }
+  .chapters li b,
+  .chapters li em,
+  .guide-line,
+  .guide-line em,
+  .quest-award {
+    font-size: 12px;
+  }
+  .guide-line {
+    gap: 4px;
+  }
+  .guide canvas {
+    height: 26px;
+    width: 26px;
+  }
+}
+
+/* Short phones need separate lanes above and below the crosshair. */
+@media (max-width: 620px) and (max-height: 800px) {
+  #debug {
+    max-height: 62px;
+    max-width: 48vw;
+    white-space: pre-wrap;
+  }
+  #flight {
+    top: calc(var(--top) + 190px);
+    left: auto;
+    right: var(--right);
+    width: 43vw;
+    transform: none;
+    white-space: normal;
+    font-size: 12px;
+  }
+  #hud:not([hidden]) ~ #messages {
+    --notice-offset: 255px;
+    top: calc(var(--top) + var(--notice-offset));
+  }
+  #messages :is(.toast, .award, .quest-award) {
+    padding: 4px 6px;
+    font-size: 11px;
+  }
+  .touch #hint {
+    max-width: calc(100vw - 244px);
+    padding: 4px;
+    font-size: 12px;
+    white-space: normal;
+  }
+  #stick {
+    width: 96px;
+    height: 96px;
+  }
+  #thumbs {
+    grid-template-columns: repeat(2, 52px);
+  }
+  #thumbs button {
+    height: 50px;
+    font-size: 14px;
+  }
+}
+@media (min-width: 700px) and (max-height: 570px) {
+  #quick kbd {
+    display: none;
+  }
+  #quick,
+  #quest-row {
+    max-width: calc(100vw - var(--left) - var(--right) - 340px);
+  }
+  #boss,
+  #flight {
+    left: auto;
+    right: calc(var(--right) + 90px);
+    transform: none;
+    width: 240px;
+    font-size: 12px;
+    padding: 3px 6px;
+  }
+  #boss {
+    top: var(--top);
+  }
+  #flight {
+    top: calc(var(--top) + 54px);
+  }
+  #hud:not([hidden]) ~ #messages {
+    top: calc(var(--top) + 99px);
+    max-width: 46vw;
+  }
+  #messages :is(.toast, .award, .quest-award),
+  #held,
+  #hint {
+    font-size: 12px;
+    padding: 2px 6px;
+  }
+  #debug {
+    top: calc(var(--top) + 100px);
+    max-height: calc(100vh - var(--top) - var(--bottom) - 202px);
+    pointer-events: auto;
+    touch-action: pan-y;
   }
 }

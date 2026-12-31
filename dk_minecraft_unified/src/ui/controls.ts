@@ -7,6 +7,7 @@ type Host = {
   touch: boolean;
   playing: boolean;
   paused: boolean;
+  readonly guideOpen?: boolean;
   open: (m: Modal) => void;
   close: () => void;
 };
@@ -35,6 +36,11 @@ export class Controls {
       if (key === 'Esc' || key === 'Escape') {
         if (host.paused) host.close();
         else host.open({ modal: 'settings' });
+        return;
+      }
+      if (key === 'G') {
+        if (host.guideOpen) host.close();
+        else host.open({ modal: 'guide' });
         return;
       }
       if (host.paused) {
@@ -169,6 +175,7 @@ export class Controls {
     hud.onclick = (e) => {
       const b = (e.target as Element).closest('button');
       if (!b || !active()) return;
+      if (b.id === 'quest-fold') host.hud.toggleQuest();
       if (b.dataset.key) command(b.dataset.key);
       if (b.dataset.act) game().inv.selectSlot(+b.dataset.act.slice(4));
       b.blur();

@@ -1,4 +1,5 @@
 import type { Difficulty, GameMode, InventoryStack, ArmorSlot, CraftingRecipe } from '../core/contracts';
+import { renderGuide } from './guide';
 import { armorSlots, type GameApp } from '../game/gameApp';
 import {
   type Modal,
@@ -12,6 +13,15 @@ import {
   paint,
   icon
 } from './common';
+// Pages publishes the game at both URLs and moves the original launcher.
+export function launcherUrl(location: URL | Location) {
+  const path = location.pathname;
+  const nested = path.endsWith('/dk_minecraft_unified/dist/index.html') ||
+    path.endsWith('/dk_minecraft_unified/dist/');
+  const local = location.protocol === 'file:' || ['localhost', '127.0.0.1'].includes(location.hostname);
+  if (nested) return new URL(local ? '../../index.html' : '../../launcher.html', location.href).href;
+  return new URL(path.includes('/dk_minecraft_unified/') ? '../index.html' : './launcher.html', location.href).href;
+}
 const headings = {
   inventory: '가방과 장비',
   crafting: '작업대',
@@ -19,6 +29,7 @@ const headings = {
   chest: '상자',
   trade: '주민 거래',
   biomes: '바이옴 워프',
+  guide: '모험 가이드',
   settings: '일시정지'
 };
 const category = {
@@ -45,6 +56,7 @@ type Host = {
 };
 export class Modals {
   current?: Modal;
+  private fromTable = false;
   private selected = -1;
   private tab = '';
   private cat: CraftingRecipe['category'] = 'basic';
@@ -97,7 +109,8 @@ export class Modals {
   }
   open(m: Modal) {
     this.current = m;
-    this.tab = m.modal === 'biomes' ? this.g.player.dimension : 'bag';
+    this.fromTable = false;
+    this.tab = m.modal === 'guide' ? 'story' : m.modal === 'biomes' ? this.g.player.dimension : 'bag';
     this.selected = -1;
     this.search = '';
     const n = m.modal === 'crafting' ? 3 : 2;
@@ -158,9 +171,14 @@ export class Modals {
         .join('') || '<p>검색 결과가 없다.</p>';
     paint(box, this.g.content);
   }
+  private guide() {
+    return (this.fromTable ? btn('back-table', '작업대로 돌아가기') : '') + renderGuide(this.g, this.tab);
+  }
   private crafting() {
     const g = this.g;
-    return `<div class="split"><div><div class="categories">${Object.entries(category)
+    return `${btn('craft-guide', '제작 가이드 보기')}<div class="split"><div><div class="categories">${Object.entries(
+      category
+    )
       .map(([k, v]) => btn('cat:' + k, v, k === this.cat ? 'active' : ''))
       .join('')}</div><div class="recipes">${g.crafting
       .listRecipes(true)
@@ -257,8 +275,18 @@ export class Modals {
     switch (a) {
       case 'close':
         return this.host.close();
+      case 'craft-guide':
+        this.fromTable = true;
+        this.current = { modal: 'guide' };
+        this.tab = 'craft';
+        return this.render(true);
+      case 'back-table':
+        this.fromTable = false;
+        this.current = { modal: 'crafting' };
+        return this.render(true);
       case 'tab':
         this.tab = k;
+        if (this.current?.modal === 'guide') return this.render(true);
         this.selected = -1;
         break;
       case 'cat':
@@ -384,19 +412,7 @@ export class Modals {
       case 'title':
         return this.host.title();
       case 'launcher':
-        void g
-          .save(true)
-          .then(
-            () =>
-              (location.href = new URL(
-                location.pathname.endsWith('/dist/index.html')
-                  ? '../../index.html'
-                  : location.pathname.includes('/dk_minecraft_unified/')
-                    ? '../index.html'
-                    : './launcher.html',
-                location.href
-              ).href)
-          );
+        void g.save(true).then(() => location.assign(launcherUrl(location)));
         return;
     }
     this.render();

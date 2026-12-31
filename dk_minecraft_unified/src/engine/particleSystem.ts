@@ -112,6 +112,24 @@ export class ParticleSystem {
       })
     );
   }
+  spawnNote(p: Vec3, color: string, yaw: number) {
+    const rows = ['00111', '00101', '00100', '00100', '11100', '11000'];
+    rows.forEach((row, j) =>
+      [...row].forEach((bit, i) => {
+        if (bit !== '1') return;
+        const dx = (i - 2) * 0.08;
+        this.emit(
+          { x: p.x + dx * Math.cos(yaw), y: p.y + (5 - j) * 0.08, z: p.z - dx * Math.sin(yaw) },
+          color,
+          0,
+          1.1,
+          0,
+          0.085,
+          1
+        );
+      })
+    );
+  }
   spawnHitSparks(p: Vec3) {
     this.burst(p, '#ffe785', 12, 6, 4, 0.043, 0.25);
   }

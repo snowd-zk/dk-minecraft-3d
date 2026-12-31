@@ -35,6 +35,9 @@ import { PlayerController, type CameraFocus, type PlayerInput } from '../engine/
 import { PlayerModel } from '../engine/playerModel';
 import type { SceneManager } from '../engine/sceneManager';
 import { blocksCamera, raycastVoxel } from '../engine/raycaster';
+import { QuestSystem } from '../systems/questSystem';
+import { safeLanding } from '../entities/shared';
+import { Villager } from '../entities/mobs/villager';
 import { PassiveAnimal, animals } from '../entities/mobs/passiveAnimals';
 
 export type StartOptions = {
@@ -119,6 +122,10 @@ export function overlapsPlayer(p: PlayerState, x: number, y: number, z: number) 
 }
 export class GameApp {
   readonly bus = createEventBus();
+  readonly quests: QuestSystem;
+  get regenTimer() {
+    return this.player.regenTimer ?? 0;
+  }
   readonly profile = new ProfileBridge();
   readonly inv: InventorySystem;
   readonly farm: FarmingAndInteractSystem;
@@ -211,6 +218,7 @@ export class GameApp {
       equipment: this.inv.equipment
     };
     const p = this.player;
+    this.quests = new QuestSystem(this.bus, p, save);
     this.mobs = new MobManager({
       registry,
       eventBus: this.bus,
@@ -262,6 +270,19 @@ export class GameApp {
     });
     this.bus.on('dimension:request_travel', (req) => {
       this.nextTravel = req;
+    });
+    this.bus.on('bell:rung', (bell) => {
+      for (const mob of this.mobs.getMobsInRadius(bell, 32, bell.dimension))
+        if (mob instanceof Villager) mob.gatherAt(bell);
+      this.mobs.particles.spawnBlockDebris({ ...bell, y: bell.y + 0.6 }, '#ffda46', 30);
+      this.toast('마을 종이 울려 주민들이 광장으로 모였다.');
+    });
+    this.bus.on('device:activated', ({ x, y, z, noteIndex }) => {
+      if (noteIndex === undefined) return;
+      const names = ['도', '레', '미', '파', '솔', '라', '시', '높은 도'];
+      const colors = ['#ff5366', '#ff9539', '#ffdf3d', '#83ed59', '#29e6ca', '#59aaff', '#b789ff', '#ff87ce'];
+      this.mobs.particles.spawnNote({ x: x + 0.5, y: y + 1.1, z: z + 0.5 }, colors[noteIndex], p.yaw);
+      this.toast('♪ ' + names[noteIndex]);
     });
     this.bus.on('bossbar:update', (bar) => (this.boss = bar));
     this.bus.on('player:damaged', () => {
@@ -407,6 +428,7 @@ export class GameApp {
       isGliding: false,
       isSneaking: false,
       rocketBoostTimer: 0,
+      rocketFlight: false,
       onGround: true,
       inWater: false,
       inLava: false,
@@ -453,6 +475,7 @@ export class GameApp {
     p.hp = p.maxHp;
     p.hunger = p.maxHunger;
     p.hurtCooldown = 2;
+    p.regenTimer = 0;
     this.land({ targetDimension: p.spawnPoint.dimension, targetPos: p.spawnPoint });
     this.toast('가방과 장비를 그대로 갖고 돌아왔다.');
     void this.save();
@@ -513,6 +536,7 @@ export class GameApp {
       furnaces: this.farm.smelting.serialize(),
       dragonDefeated: this.mobs.dragonDefeated,
       starSeedsCollected: [...this.mobs.starSeedsCollected],
+      ...this.quests.snapshot(),
       rings: [...this.rings]
     };
   }
@@ -595,7 +619,31 @@ export class GameApp {
   }
   private canEat() {
     const p = this.player;
-    return p.hp < p.maxHp || p.hunger < p.maxHunger;
+    return (
+      this.held === 'chorus_fruit' || this.held === 'golden_apple' || p.hp < p.maxHp || p.hunger < p.maxHunger
+    );
+  }
+  private chorusDestination() {
+    const p = this.player,
+      ctx = this.mobs.context();
+    const width = 21,
+      cells = width * width;
+    const start = Math.floor(Math.random() * cells);
+    // Coprime stride visits each column once, spreading early probes across the ring.
+    for (let i = 0; i < cells; i++) {
+      const cell = (start + i * 173) % cells;
+      const x = Math.floor(p.x) + (cell % width) - 10;
+      const z = Math.floor(p.z) + Math.floor(cell / width) - 10;
+      const radius = Math.hypot(x + 0.5 - p.x, z + 0.5 - p.z);
+      if (radius < 5 || radius > 10) continue;
+      const dest = safeLanding(ctx, { x, y: p.y, z }, 2, 0, 8);
+      if (
+        dest &&
+        dest.y >= this.world.voidRescueY &&
+        Math.hypot(radius, dest.y - p.y) <= 10 &&
+        !ctx.getMobsInRadius(dest, 1).length
+      ) return dest;
+    }
   }
   use() {
     const { origin, dir, mob, cameraRay, hit: h } = this.aim();
@@ -616,13 +664,32 @@ export class GameApp {
       if (!this.consume('arrow')) return this.toast('화살이 필요하다.');
       return combat.fireArrow(origin, dir, item?.attackDamage);
     }
-    if (
-      id &&
-      item?.foodRestore &&
-      this.canEat() &&
-      !(id === 'carrot' && h.blockId === B.FARMLAND) &&
-      this.consume(id)
-    ) {
+    if (id && item?.foodRestore && this.canEat() && !(id === 'carrot' && h.blockId === B.FARMLAND)) {
+      const dest = id === 'chorus_fruit' ? this.chorusDestination() : undefined;
+      if (id === 'chorus_fruit' && !dest) return this.toast('주변에 안전한 착지 지점이 없다. 다른 곳에서 다시 시도한다.');
+      if (!this.consume(id)) return;
+      if (dest) {
+        this.mobs.particles.spawnBlockDebris(origin, '#c279ff', 22);
+        Object.assign(p, dest, {
+          vx: 0,
+          vy: 0,
+          vz: 0,
+          onGround: true,
+          isGliding: false,
+          isFlying: false,
+          rocketBoostTimer: 0,
+          rocketFlight: false,
+          inWater: false,
+          inLava: false
+        });
+        this.resetCamera();
+        this.cancelAttack();
+        this.mobs.particles.spawnBlockDebris({ ...dest, y: dest.y + 1 }, '#c279ff', 28);
+        this.bus.emit('sound:play', { kind: 'enderman_teleport' });
+      } else if (id === 'golden_apple') {
+        p.regenTimer = 12;
+        this.mobs.particles.spawnBlockDebris(origin, '#ffda46', 20);
+      }
       p.hunger = Math.min(p.maxHunger, p.hunger + item.foodRestore);
       p.hp = Math.min(p.maxHp, p.hp + (item.healRestore ?? 0));
       this.bus.emit('sound:play', { kind: 'eat' });
@@ -755,7 +822,10 @@ export class GameApp {
   }
   private checkRings(prev: Vec3) {
     const p = this.player;
-    if (!p.isGliding) return;
+    if (!p.isGliding) {
+      p.rocketFlight = false;
+      return;
+    }
     this.flight += Math.hypot(p.x - prev.x, p.y - prev.y, p.z - prev.z);
     if (this.flight >= 20) {
       this.profile.recordFlight(this.flight);
@@ -763,11 +833,13 @@ export class GameApp {
     }
     for (const m of this.world.getMarkers('sky_ring')) {
       const t = (m.z + 0.5 - prev.z) / (p.z - prev.z);
-      if (this.rings.has(m.id) || !(t > 0 && t <= 1)) continue;
+      if (!(t > 0 && t <= 1)) continue;
       if (
         Math.hypot(prev.x + t * (p.x - prev.x) - m.x - 0.5, prev.y + t * (p.y - prev.y) - m.y) <
         Number(m.data?.radius ?? 3.5)
       ) {
+        this.bus.emit('ring:passed', { rocket: !!p.rocketFlight });
+        if (this.rings.has(m.id)) continue;
         this.rings.add(m.id);
         this.profile.recordFlight(0, 1);
         p.xp += 10;
@@ -780,6 +852,12 @@ export class GameApp {
     const dt = Math.max(0, Math.min(0.05, delta)),
       p = this.player;
     const prev = { x: p.x, y: p.y, z: p.z };
+    if (this.regenTimer > 0 && p.hp > 0) {
+      const before = this.regenTimer;
+      p.regenTimer = Math.max(0, before - dt);
+      if (p.regenTimer < 1e-8) p.regenTimer = 0;
+      if (Math.ceil(p.regenTimer - 1e-8) < Math.ceil(before - 1e-8)) p.hp = Math.min(p.maxHp, p.hp + 1);
+    }
     this.controller.update(dt, input);
     this.checkRings(prev);
     const meters = Math.hypot(p.x - prev.x, p.z - prev.z);
@@ -897,6 +975,7 @@ export class GameApp {
   }
   dispose() {
     this.offChorus();
+    this.quests.dispose();
     this.profile.dispose();
     this.controller.dispose();
     this.model.dispose();

@@ -36,6 +36,9 @@ class Client {
   private stamp = 0;
   private frames = 0;
   private hudTime = 0;
+  get guideOpen() {
+    return this.modals.current?.modal === 'guide';
+  }
   get paused() {
     return !!this.modals.current;
   }
@@ -60,15 +63,8 @@ class Client {
     void this.loadTitle();
     requestAnimationFrame(this.frame);
   }
-  private async loadTitle() {
-    try {
-      for (const key of Object.keys(localStorage).filter((k) => k.startsWith('dk.pending.'))) {
-        const saved: WorldSaveSnapshot = JSON.parse(localStorage.getItem(key)!);
-        const old = await this.storage.loadWorld(saved.slotId);
-        if (!old || old.updatedAt < saved.updatedAt) await this.storage.saveWorld(saved);
-        localStorage.removeItem(key);
-      }
-    } catch {}
+  private async loadTitle(savedTab = false) {
+    await this.storage.recoverPending();
     const worlds = await this.storage.listWorlds();
     if (this.playing) return;
     showTitle(
@@ -76,10 +72,11 @@ class Client {
       this.content,
       worlds,
       (o, s) => this.start(o, s),
-      async (id) => {
-        await this.storage.deleteWorld(id);
-        await this.loadTitle();
-      }
+      async (ids) => {
+        await this.storage.deleteWorlds(ids);
+        await this.loadTitle(true);
+      },
+      savedTab
     );
   }
   async title() {
@@ -100,7 +97,7 @@ class Client {
     if (!save && innerWidth < 600) g.player.cameraMode = 'first_person';
     g.bus.on('sound:play', (e) => this.audio.play(e.kind, e.pitch, e.noteIndex));
     g.bus.on('ui:open_modal', (m) => this.open(m));
-    g.bus.on('toast:show', (e) => this.hud.notify(e.text));
+    g.bus.on('toast:show', (e) => this.hud.notify(e.text, false, e.tone === 'success'));
     g.bus.on('badge:unlocked', (e) => this.hud.notify(e.title, true));
     this.playing = true;
     el('title').hidden = true;

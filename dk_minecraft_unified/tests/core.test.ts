@@ -540,3 +540,61 @@ describe('streaming integration', () => {
     expect(heights.slice(1).every((h, i) => Math.abs(h - heights[i]) <= 3)).toBe(true);
   });
 });
+
+it('keeps the rear horizon level through full turns, walls, corners, flight and close aim', () => {
+  const w = make(),
+    p = player();
+  w.ensureChunk(0, 0);
+  const controller = new PlayerController(p, w, w.blocks);
+  const camera = new THREE.PerspectiveCamera(72, 1, 0.05, 300);
+  const horizontal = new THREE.Vector3();
+  for (const scenario of ['open', 'wall', 'corner']) {
+    for (let y = 46; y < 51; y++)
+      for (let k = 2; k < 11; k++) {
+        if (scenario !== 'open') w.setBlock(k, y, 7, B.STONE);
+        if (scenario === 'corner') w.setBlock(6, y, k, B.STONE);
+      }
+    for (camera.aspect of [1280 / 800, 1024 / 768, 390 / 844])
+      for (p.isGliding of [false, true])
+        for (const close of [false, true])
+          for (p.pitch of [-1.48, -1.4, -0.9, -0.35, 0, 0.35, 0.9, 1.4, 1.48])
+            for (let step = 0; step <= 24; step++) {
+              p.yaw = (step * Math.PI) / 12;
+              const point = controller
+                .getEyePosition()
+                .addScaledVector(controller.getLookDirection(), close ? 0.42 : 8);
+              controller.updateCamera(camera, 1 / 60, { point, raiseForCloseTarget: close, virtual: !close });
+              camera.updateMatrixWorld();
+              horizontal.setFromMatrixColumn(camera.matrixWorld, 0);
+              expect(Math.abs(horizontal.y)).toBeLessThan(1e-4);
+              expect(camera.fov).toBeLessThanOrEqual(90);
+            }
+  }
+  controller.dispose();
+  w.dispose();
+}, 15000);
+
+it('keeps the front camera level and facing the player while turning next to a wall', () => {
+  const w = make(), p = player();
+  const ctrl = new PlayerController(p, w, w.blocks);
+  const camera = new THREE.PerspectiveCamera(72, 1, 0.05, 300);
+  const right = new THREE.Vector3();
+  p.cameraMode = 'third_front';
+  for (let x = 0; x < 14; x++)
+    for (let y = 46; y <= 51; y++) w.setBlock(x, y, 7, B.STONE);
+  for (camera.aspect of [1280 / 800, 1024 / 768, 390 / 844])
+    for (p.isGliding of [false, true])
+      for (p.pitch of [-1.35, -0.8, 0, 0.8, 1.35])
+        for (let step = 0; step <= 36; step++) {
+          p.yaw = step * Math.PI / 18;
+          p.x = 6 + 3 * Math.sin(p.yaw);
+          ctrl.updateCamera(camera);
+          camera.updateMatrixWorld();
+          right.setFromMatrixColumn(camera.matrixWorld, 0);
+          expect(Math.abs(right.y)).toBeLessThan(1e-4);
+          expect(camera.position.distanceTo(ctrl.getEyePosition())).toBeGreaterThan(0.68);
+          expect(Math.abs(ctrl.getEyePosition().project(camera).y)).toBeLessThan(1);
+        }
+  ctrl.dispose();
+  w.dispose();
+});

@@ -19,6 +19,7 @@ export interface DroppedItem extends DroppedItemSnapshot {
   age: number;
   markerId?: string;
   barterable: boolean;
+  fromSheep?: boolean;
 }
 export type Pickup = (itemId: string, count: number, markerId?: string) => boolean | void;
 export class DroppedItemManager {
@@ -95,7 +96,13 @@ export class DroppedItemManager {
             (d.markerId ? onPickup(d.itemId, d.count, d.markerId) : onPickup(d.itemId, d.count)) !== false
           ) {
             this.remove(d);
-            this.eventBus.emit('item:picked', { itemId: d.itemId, count: d.count });
+            const pickup = { itemId: d.itemId, count: d.count };
+            if (d.itemId === 'wool_white' || d.itemId === 'star_seed') {
+              this.eventBus.emit('item:picked', {
+                ...pickup,
+                source: d.markerId ? 'marker' : d.fromSheep ? 'sheep' : 'drop'
+              });
+            } else this.eventBus.emit('item:picked', pickup);
             this.eventBus.emit('sound:play', { kind: 'pickup' });
           }
           break;

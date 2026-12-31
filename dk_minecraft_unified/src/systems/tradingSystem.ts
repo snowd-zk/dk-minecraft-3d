@@ -57,7 +57,7 @@ export class TradingSystem {
     const o = this.offers.find((o) => o.id === offerId);
     if (!o || !inventory.exchange([o.cost], [o.reward])) return false;
     this.bus?.emit('codex:unlocked', { key: 'emerald' });
-    const picked = { ...o.reward, source: 'villager' };
+    const picked = { ...o.reward, source: 'villager' as const };
     this.bus?.emit('item:picked', picked);
     return true;
   }

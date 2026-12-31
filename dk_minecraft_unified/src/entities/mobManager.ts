@@ -295,7 +295,11 @@ export class MobManager {
     let armor = 0;
     for (const id of Object.values(p.equipment))
       if (typeof id === 'string') armor += this.items.get(id)?.armorDefense ?? 0;
-    const damage = amount * (1 - Math.min(20, armor) * 0.04) * (p.difficulty === 'easy' ? 0.65 : 1);
+    const damage =
+      amount *
+      ((p.regenTimer ?? 0) > 0 ? 0.5 : 1) *
+      (1 - Math.min(20, armor) * 0.04) *
+      (p.difficulty === 'easy' ? 0.65 : 1);
     p.hp = Math.max(0, p.hp - damage);
     p.hurtCooldown = 0.6;
     this.eventBus.emit('player:damaged', { amount: damage, source });
@@ -345,7 +349,9 @@ export class MobManager {
       particles: this.particles,
       spawnMob: (type, p, d, data) => this.spawnMob(type, p, d, data),
       spawnDrop: (item, count, p, d, vel) => {
-        this.drops.spawn(item, count, p, d, vel).barterable = false;
+        const drop = this.drops.spawn(item, count, p, d, vel);
+        drop.barterable = false;
+        if (item === 'wool_white') drop.fromSheep = true;
       },
       getMobsInRadius: (p, r) =>
         this.getMobsInRadius(p, r, dim).filter(

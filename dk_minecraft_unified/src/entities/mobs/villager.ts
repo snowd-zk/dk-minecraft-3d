@@ -4,6 +4,12 @@ import { BaseMob, box, eyes, joint } from '../shared';
 
 const jobs: TradeOffer['profession'][] = ['farmer', 'shepherd', 'carpenter', 'weaponsmith'];
 export class Villager extends BaseMob {
+  private rally?: Vec3;
+  private rallySeconds = 0;
+  gatherAt(bell: Vec3) {
+    this.rally = bell;
+    this.rallySeconds = 18;
+  }
   private cottage = false;
   readonly profession: TradeOffer['profession'];
   constructor(p: Vec3, dim: DimensionId, data?: MobData) {
@@ -37,6 +43,12 @@ export class Villager extends BaseMob {
   }
   protected think(ctx: MobUpdateContext) {
     const danger = ctx.getMobsInRadius(this, 8).find((m) => m.type === 'zombie' || m.type === 'creeper');
+    this.rallySeconds -= ctx.dt;
+    if (this.rally && this.rallySeconds > 0 && !danger) {
+      this.aiState = 'gather';
+      this.moveTo(this.rally, 2.6, 1.5);
+      return;
+    }
     if (ctx.isNight || danger) {
       this.aiState = 'flee';
       if (this.cottage && this.z > this.home.z + 2.5 && Math.abs(this.x - this.home.x) > 0.25)
@@ -46,7 +58,7 @@ export class Villager extends BaseMob {
       else this.moveTo(this.home, 3.6, 0.2);
       return;
     }
-    if (this.aiState === 'flee') this.vx = this.vz = 0;
+    if (this.aiState === 'flee' || this.aiState === 'gather') this.vx = this.vz = 0;
     this.aiState = 'idle';
     this.wander(ctx, 0.85, 6);
   }

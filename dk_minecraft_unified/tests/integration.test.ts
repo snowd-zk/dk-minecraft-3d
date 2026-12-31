@@ -1,3 +1,4 @@
+import { QUESTS } from '../src/systems/questSystem';
 import * as THREE from 'three';
 import { SceneManager } from '../src/engine/sceneManager';
 import { raycastVoxel } from '../src/engine/raycaster';
@@ -1214,4 +1215,210 @@ it('eats one piece of rotten flesh for a small hunger refill', () => {
   g.use();
   expect(g.player.hunger).toBe(12);
   expect(g.inv.countItem('rotten_flesh')).toBe(1);
+});
+
+it('reopens a world with mining progress and counts wool only when collected from sheep', async () => {
+  const g = boot();
+  const chop = (x: number) => {
+    g.world.setBlock(x, 80, 0, B.OAK_LOG);
+    g.farm.breakBlock(g.world, g.player, g.inv, x, 80, 0);
+  };
+  chop(1);
+  chop(2);
+  await g.save();
+  const saved = await g.storage.loadWorld(g.slotId);
+  const next = new GameApp(g.content, start, g.storage, saved!);
+  sessions.push(next);
+  expect(next.quests.getProgressSummary().count).toBe(2);
+  const { world, farm, player, inv, mobs } = next;
+  world.setBlock(3, 80, 0, B.BIRCH_LOG);
+  farm.breakBlock(world, player, inv, 3, 80, 0);
+  expect(player.xp).toBe(25);
+  inv.selectSlot(0);
+  inv.hotbar[0] = { itemId: 'crafting_table', count: 1 };
+  expect(farm.placeBlock(world, player, inv, 2, 54, 0)).toBe(true);
+  expect(next.quests.getCurrentQuest()?.id).toBe('wool');
+  const sheep = mobs.spawnMob('sheep', { x: player.x, y: player.y, z: player.z }, 'overworld');
+  sheep.onInteract?.({ ...mobs.context(), heldItemId: 'shears', consumeItem: () => true });
+  for (let i = 0; i < 20; i++) next.tick(0.05);
+  expect(next.snapshot().completedQuests).toEqual(['logs', 'table', 'wool']);
+  expect(next.quests.getCurrentQuest()?.id).toBe('bed');
+  await g.storage.deleteWorld(g.slotId);
+});
+
+it('rings the bell for villagers within 32 blocks in this dimension only', () => {
+  const g = boot();
+  const { world, farm, player, inv, mobs } = g;
+  const villager = (x: number, dim = 'overworld') => mobs.spawnMob('villager', { x, y: 54, z: 1.5 }, dim);
+  const near = villager(6.5),
+    far = villager(34.5),
+    other = villager(6.5, 'nether');
+  const gold = vi.spyOn(mobs.particles, 'spawnBlockDebris');
+  const messages: string[] = [];
+  g.bus.on('toast:show', (e) => messages.push(e.text));
+  world.setBlock(1, 54, 1, B.BELL);
+  farm.interactBlock(world, player, inv, 1, 54, 1);
+  for (let i = 0; i < 40; i++) g.tick(0.05);
+  expect(near.aiState).toBe('gather');
+  expect(near.x).toBeLessThan(3.1);
+  expect(far.aiState).not.toBe('gather');
+  expect(other.aiState).not.toBe('gather');
+  expect(messages).toContain('마을 종이 울려 주민들이 광장으로 모였다.');
+  expect(gold).toHaveBeenCalledWith(expect.objectContaining({ x: 1.5 }), '#ffda46', 30);
+});
+
+it('finds a safe chorus destination and retains the fruit if only hazards or blocked cells exist', () => {
+  const g = boot();
+  const { world, inv, player: p } = g;
+  Object.assign(p, { x: 0.5, y: 105, z: 0.5, hunger: 11, vy: -5 });
+  inv.hotbar[0] = { itemId: 'chorus_fruit', count: 1 };
+  world.setBlock(5, 104, 0, B.MAGMA_BLOCK);
+  world.setBlock(6, 104, 0, B.STONE);
+  world.setBlock(6, 106, 0, B.LAVA);
+  world.setBlock(4, 104, 0, B.STONE);
+  world.setBlock(11, 104, 0, B.STONE);
+  g.use();
+  expect(p.x).toBe(0.5);
+  expect(inv.countItem('chorus_fruit')).toBe(1);
+  const effects = vi.spyOn(g.mobs.particles, 'spawnBlockDebris');
+  const sounds: string[] = [];
+  g.bus.on('sound:play', (e) => sounds.push(e.kind));
+  world.setBlock(9, 104, 0, B.STONE);
+  g.use();
+  expect(p).toMatchObject({ x: 9.5, y: 105, z: 0.5, vy: 0, hunger: 15, onGround: true });
+  expect(inv.countItem('chorus_fruit')).toBe(0);
+  expect(effects).toHaveBeenCalledTimes(2);
+  expect(sounds).toContain('enderman_teleport');
+});
+
+it('applies immediate healing, half damage and twelve seconds of regeneration across reload', () => {
+  const g = boot();
+  g.inv.selectSlot(5);
+  g.player.hp = 2;
+  g.use();
+  expect(g.player.hp).toBe(10);
+  expect(g.regenTimer).toBe(12);
+  for (let i = 0; i < 20; i++) g.tick(0.05);
+  expect(g.player.hp).toBe(11);
+  const next = new GameApp(g.content, start, g.storage, g.snapshot());
+  sessions.push(next);
+  expect(next.regenTimer).toBeCloseTo(11);
+  const p = next.player;
+  next.mobs.context().damagePlayer(4, 'test');
+  const protectedDamage = 11 - p.hp;
+  expect(protectedDamage).toBeGreaterThan(0);
+  for (let i = 0; i < 220; i++) next.tick(0.05);
+  expect(next.regenTimer).toBe(0);
+  expect(p.hp).toBe(p.maxHp);
+  next.mobs.context().damagePlayer(4, 'test');
+  expect(p.maxHp - p.hp).toBeCloseTo(protectedDamage * 2);
+  const after = p.hp;
+  for (let i = 0; i < 30; i++) next.tick(0.05);
+  expect(p.hp).toBe(after);
+});
+
+it('matches note particles and names to eight pitches from manual and powered notes', () => {
+  const g = boot();
+  const { world, farm, inv, player } = g;
+  const notes = vi.spyOn(g.mobs.particles, 'spawnNote');
+  const labels: string[] = [];
+  g.bus.on('toast:show', (e) => labels.push(e.text));
+  world.setBlock(1, 54, 1, B.NOTE_BLOCK);
+  world.setBlock(1, 54, 2, B.LEVER);
+  farm.interactBlock(world, player, inv, 1, 54, 2);
+  for (let i = 0; i < 7; i++) farm.interactBlock(world, player, inv, 1, 54, 1);
+  expect(labels).toEqual(['도', '레', '미', '파', '솔', '라', '시', '높은 도'].map((n) => '♪ ' + n));
+  expect(new Set(notes.mock.calls.map((call) => call[1])).size).toBe(8);
+});
+
+it('credits a rocket flight through a previously cleared ring without duplicating the ring bonus', () => {
+  const first = boot();
+  const save = first.snapshot();
+  const ring = first.world.getMarkers('sky_ring')[0];
+  save.completedQuests = QUESTS.slice(0, 8).map((q) => q.id);
+  save.rings = [ring.id];
+  const g = new GameApp(first.content, start, first.storage, save);
+  sessions.push(g);
+  Object.assign(g.player, {
+    x: ring.x + 0.5,
+    y: ring.y,
+    z: ring.z + 0.4,
+    yaw: Math.PI,
+    pitch: 0,
+    onGround: false,
+    vz: 15
+  });
+  g.rocket();
+  g.tick(0.03);
+  expect(g.quests.getCurrentQuest()?.id).toBe('circuit');
+  expect(g.player.xp).toBe(QUESTS[8].xp);
+  expect(g.rings.size).toBe(1);
+});
+
+it('collects a Nether marker and completes the story from real crystal and dragon deaths', async () => {
+  const first = boot('nether');
+  const save = first.snapshot();
+  save.completedQuests = QUESTS.slice(0, 13).map((q) => q.id);
+  const g = new GameApp(first.content, start, first.storage, save);
+  sessions.push(g);
+  const { x, y, z } = g.player;
+  g.world.addMarker({ type: 'star_seed', x, y: y + 0.65, z });
+  g.tick(0.02);
+  expect(g.quests.getCurrentQuest()?.id).toBe('dragon');
+  g.warp('end_central_island');
+  const mobs = g.mobs.listInDimension('end');
+  const crystal = mobs.find((m) => m.type === 'end_crystal')!;
+  g.mobs.damageMob(crystal, 10, 'arrow');
+  expect(g.quests.getProgressSummary().count).toBe(1);
+  g.mobs.damageMob(
+    mobs.find((m) => m.type === 'ender_dragon')!,
+    1000
+  );
+  expect(g.quests.getProgressSummary().percent).toBe(100);
+  await g.save();
+  const stored = await g.storage.loadWorld(g.slotId);
+  expect(stored?.completedQuests).toEqual(QUESTS.map((q) => q.id));
+  expect(stored?.dragonDefeated).toBe(true);
+  await g.storage.deleteWorld(g.slotId);
+});
+
+it('rejects chorus destinations below the End rescue limit and returns from the void between islands', () => {
+  const g = boot();
+  g.travel('end');
+  const { player: p, inv, world: w } = g;
+  const y = w.voidRescueY + 1;
+  Object.assign(p, { x: 80.5, y, z: 0.5, pitch: 0, yaw: 0 });
+  w.ensureChunksAround(p.x, p.z, 1);
+  w.setBlock(80, y - 1, 0, B.END_STONE);
+  w.setBlock(86, y - 3, 0, B.END_STONE);
+  inv.hotbar[0] = { itemId: 'chorus_fruit', count: 1 };
+  g.use();
+  expect(inv.countItem('chorus_fruit')).toBe(1);
+  expect(p.x).toBe(80.5);
+  p.x = 83.5;
+  p.y = y - 2;
+  expect(w.getSurfaceY(p.x, p.z)).toBeLessThan(0);
+  g.tick(0.02);
+  expect(p.dimension).toBe('end');
+  expect(Math.hypot(p.x, p.z)).toBeLessThan(52);
+  expect(p.y).toBeGreaterThan(w.voidRescueY);
+  expect(w.blocks.isSolid(w.getBlock(p.x, p.y - 1, p.z))).toBe(true);
+  expect(w.getBlock(p.x, p.y, p.z)).toBe(B.AIR);
+});
+
+it('halves contact damage during the golden shield and ends protection on respawn', () => {
+  const g = boot();
+  const p = g.player;
+  g.world.setBlock(p.x, p.y - 1, p.z, B.MAGMA_BLOCK);
+  g.tick(0.05);
+  const damage = p.maxHp - p.hp;
+  expect(damage).toBeGreaterThan(0);
+  g.inv.selectSlot(5);
+  g.use();
+  p.hurtCooldown = 0;
+  g.tick(0.05);
+  expect(p.maxHp - p.hp).toBeCloseTo(damage / 2);
+  p.hp = 0;
+  g.tick(0.05);
+  expect(g.regenTimer).toBe(0);
 });
