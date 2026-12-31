@@ -389,7 +389,11 @@ export class Modals {
           .then(
             () =>
               (location.href = new URL(
-                location.pathname.endsWith('/dist/index.html') ? '../../index.html' : '../index.html',
+                location.pathname.endsWith('/dist/index.html')
+                  ? '../../index.html'
+                  : location.pathname.includes('/dk_minecraft_unified/')
+                    ? '../index.html'
+                    : './launcher.html',
                 location.href
               ).href)
           );
