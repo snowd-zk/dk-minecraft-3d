@@ -1,3 +1,4 @@
+import { pivotHeight } from './playerPose';
 import * as THREE from 'three';
 import {
   CORE_BLOCKS as B,
@@ -21,19 +22,38 @@ export interface PlayerInput {
   rocket?: boolean;
   toggleFlight?: boolean;
 }
+export interface CameraFocus {
+  point: THREE.Vector3;
+  raiseForCloseTarget: boolean;
+  virtual?: boolean;
+}
 interface Hooks {
   bus?: EventBus;
   particles?: ParticleSystem;
   consumeRocket?: () => boolean;
+  cameraObstacles?: () => THREE.Box3[];
   voidRescueY?: number;
 }
 const clamp = THREE.MathUtils.clamp;
+// Leave a little room beyond the 0.68 m visibility recovery threshold.
+const minArm = 0.7;
 const radius = 0.295,
   epsilon = 0.00001;
+const lensOffsets = [
+  [0, 0, 0],
+  [0.11, 0, 0],
+  [-0.11, 0, 0],
+  [0, 0.11, 0],
+  [0, -0.11, 0],
+  [0, 0, 0.11],
+  [0, 0, -0.11]
+].map(([x, y, z]) => new THREE.Vector3(x, y, z));
 export class PlayerController {
   private keys = new Set<string>();
   private prev: PlayerInput = {};
   private arm = 0;
+  private cameraMode?: CameraMode;
+  private cameraOffset = new THREE.Vector3();
   private jumpAge = 1;
   private detach?: () => void;
   constructor(
@@ -100,12 +120,11 @@ export class PlayerController {
   cycleCamera(): CameraMode {
     const p = this.state;
     p.cameraMode =
-      p.cameraMode === 'first_person'
-        ? 'third_back'
-        : p.cameraMode === 'third_back'
+      p.cameraMode === 'third_back'
+        ? 'first_person'
+        : p.cameraMode === 'first_person'
           ? 'third_front'
-          : 'first_person';
-    this.arm = 0;
+          : 'third_back';
     return p.cameraMode;
   }
   private get wings() {
@@ -333,40 +352,254 @@ export class PlayerController {
       p.pitch = Math.max(0.36, p.pitch);
     }
   }
-  updateCamera(camera: THREE.PerspectiveCamera, dt = 1 / 60) {
+  // Sweep the lens as well as its center. Every shoulder and transition uses the
+  // same collision volume, so sliding around a corner can't put the lens inside it.
+  private cameraLimit(eye: THREE.Vector3, boom: THREE.Vector3, range: number) {
+    let limit = range;
+    const start = new THREE.Vector3();
+    for (const offset of lensOffsets) {
+      start.copy(eye).add(offset);
+      const hit = raycastVoxel(this.world, this.blocks, start, boom, limit + 0.09, { solidOnly: true });
+      if (hit.hit) limit = Math.min(limit, Math.max(0.02, hit.distance - 0.09));
+    }
+    return limit;
+  }
+
+  private thirdPerson(camera: THREE.PerspectiveCamera, dt: number, focus?: CameraFocus) {
     const p = this.state,
       eye = this.getEyePosition(),
       dir = this.getLookDirection();
-    if (p.cameraMode === 'first_person') {
-      camera.position.copy(eye);
-      camera.rotation.set(p.pitch, p.yaw, 0, 'YXZ');
-      this.arm = 0;
-    } else {
-      const sign = p.cameraMode === 'third_back' ? -1 : 1;
-      const boom = dir.clone().multiplyScalar(sign),
-        range = p.isGliding ? 4.55 : 3.45;
-      let limit = range;
-      for (const [dx, dy, dz] of [
-        [0, 0, 0],
-        [0.14, 0, 0],
-        [-0.14, 0, 0],
-        [0, 0.14, 0],
-        [0, -0.14, 0],
-        [0, 0, 0.14],
-        [0, 0, -0.14]
-      ]) {
-        const hit = raycastVoxel(
-          this.world,
-          this.blocks,
-          { x: eye.x + dx, y: eye.y + dy, z: eye.z + dz },
-          boom,
-          range
+    const back = p.cameraMode === 'third_back';
+    const right = new THREE.Vector3(Math.cos(p.yaw), 0, -Math.sin(p.yaw));
+    const up = new THREE.Vector3().crossVectors(right, dir);
+    const axis = dir.clone().multiplyScalar(back ? -1 : 1);
+    const torso = new THREE.Vector3(p.x, p.y + pivotHeight(p), p.z);
+    const obstacles = this.hooks.cameraObstacles?.() ?? [];
+    const center = eye.clone().lerp(torso, 0.5);
+    const ray = new THREE.Ray(torso);
+    const point = new THREE.Vector3();
+    let target = back && focus ? focus.point : center;
+    // Match lookAt's basis. Include the body's actual pivot, with room below
+    // it for the belt and touch controls. A negative depth cannot be fixed by FOV.
+    const framing = (position: THREE.Vector3, sight: THREE.Vector3) => {
+      const forward = sight.clone().normalize();
+      const horizontal = forward.clone().cross(up).normalize();
+      const vertical = horizontal.clone().cross(forward);
+      const slope = (point: THREE.Vector3, margin: number) => {
+        const delta = point.clone().sub(position);
+        const depth = delta.dot(forward);
+        if (depth <= camera.near + 0.08) return Infinity;
+        return (
+          Math.max(Math.abs(delta.dot(horizontal)) / camera.aspect, Math.abs(delta.dot(vertical))) /
+          (depth * margin)
         );
-        if (hit.hit) limit = Math.min(limit, Math.max(0.02, hit.distance - 0.15));
+      };
+      return Math.max(slope(eye, 0.78), slope(torso, camera.aspect < 0.85 ? 0.47 : 0.57));
+    };
+    const range = p.isGliding ? 4.55 : 3.45;
+    const reach = eye.distanceTo(target);
+    // Work in look space so the spring follows yaw and pitch without input lag.
+    const probe = (offset: THREE.Vector3, maxLength = range) => {
+      const boom = axis
+        .clone()
+        .multiplyScalar(offset.z)
+        .addScaledVector(right, offset.x)
+        .addScaledVector(up, offset.y)
+        .normalize();
+      // At the pitch limit a straight downward arm would run through the torso.
+      boom.y = Math.max(boom.y, -Math.hypot(boom.x, boom.z));
+      boom.normalize();
+      const limit = this.cameraLimit(eye, boom, maxLength);
+      let length = this.arm
+        ? Math.min(limit, Math.max(minArm, THREE.MathUtils.damp(this.arm, limit, 11, dt)))
+        : limit;
+      const position = eye.clone().addScaledVector(boom, length);
+      const sight = target.clone().sub(position);
+      let slope = framing(position, sight);
+      // Damping can leave the torso behind the near plane even though the
+      // destination is safe. Move out immediately when that improves framing.
+      if (slope > 1.5 && length < limit) {
+        const end = eye.clone().addScaledVector(boom, limit);
+        const endSlope = framing(end, target.clone().sub(end));
+        if (endSlope < slope) {
+          length = limit;
+          position.copy(end);
+          sight.subVectors(target, end);
+          slope = endSlope;
+        }
       }
-      this.arm = !this.arm ? limit : Math.min(limit, THREE.MathUtils.damp(this.arm, limit, 11, dt));
-      camera.position.copy(eye).addScaledVector(boom, this.arm);
-      camera.lookAt(eye);
+      const bodyRay = torso.clone().sub(position);
+      const bodyClear =
+        Number.isFinite(slope) &&
+        !raycastVoxel(this.world, this.blocks, position, bodyRay, bodyRay.length(), { solidOnly: true }).hit;
+      // Prefer a clear shoulder without letting a crowd force first person.
+      ray.direction.copy(bodyRay).normalize().negate();
+      const obscured = obstacles.some(
+        (box) => ray.intersectBox(box, point) && point.distanceToSquared(torso) < bodyRay.lengthSq()
+      );
+      // Stop just before the eye-ray hit face, including for block edges and mobs.
+      const clear =
+        !back ||
+        !focus ||
+        !raycastVoxel(this.world, this.blocks, position, sight, sight.length() - 1e-5, { solidOnly: true })
+          .hit;
+      // In look space the helmet is roughly a 0.60 m cube. Test the line at
+      // its front face so easing into a near target doesn't cross the helmet.
+      const span = length * Math.max(Math.abs(offset.x), Math.abs(offset.y));
+      const clearsHelmet = span * (reach - 0.3) > 0.3 * (reach + length * offset.z);
+      return { offset, limit, length, position, clear, clearsHelmet, bodyClear, obscured, slope };
+    };
+
+    const down = THREE.MathUtils.smoothstep(-p.pitch, 0.35, 1.1);
+    const near = focus?.raiseForCloseTarget ? 1 - THREE.MathUtils.smoothstep(reach, 0.45, 1.45) : 0;
+    const side = back && focus ? Math.min(0.44, 0.3 * camera.aspect) + 0.26 * down : 0;
+    const lift = back && focus ? (camera.aspect < 0.85 ? 0.4 : 0.24) + 0.4 * down + 2.05 * near : 0;
+    const shoulder = (x: number, y: number, z = 1) => new THREE.Vector3(x, y, z).normalize();
+    let best = probe(shoulder(side, lift));
+    // Prefer a smaller shoulder and then an overhead view to zooming into a wall.
+    const usable = (c: typeof best) => c.bodyClear && c.length >= minArm;
+    const preferred = (c: typeof best) => usable(c) && c.clear && !c.obscured;
+    const choose = (c: typeof best) => {
+      if (!c.bodyClear) return;
+      if (usable(c) !== usable(best)) {
+        if (usable(c)) best = c;
+        return;
+      }
+      if (preferred(c) !== preferred(best)) {
+        if (preferred(c)) best = c;
+        return;
+      }
+      // Avoid an extreme wide angle when a comparable, clearer view exists.
+      const score = (v: typeof best) => v.limit / Math.max(1, v.slope);
+      if (!best.bodyClear || score(c) > score(best) + 0.05) best = c;
+    };
+    const consider = (offset: THREE.Vector3) => {
+      if (preferred(best) && best.limit >= range && best.slope <= 1) return;
+      const candidate = probe(offset);
+      choose(candidate);
+      // A long corridor sightline can hit a ledge the shorter eye ray misses.
+      if (!preferred(best) && candidate.length > minArm) choose(probe(offset, minArm));
+    };
+    if (back && focus && (!preferred(best) || best.limit < range)) {
+      consider(shoulder(side * 0.45, lift + 0.12));
+      consider(shoulder(0, lift + 0.26));
+      consider(shoulder(-side, lift));
+      if (near > 0) {
+        consider(shoulder(lift, 0));
+        consider(shoulder(-lift, 0));
+      }
+      consider(shoulder(side, 0));
+      consider(shoulder(-side, 0));
+      consider(shoulder(0, 0));
+    }
+    // Looking up or down in a one-block-wide passage can leave only the
+    // world-aligned corridor open, diagonally between the look-space probes.
+    const tryCorridor = () => {
+      for (const component of ['x', 'z', 'y'] as const) {
+        const sign = axis[component] < 0 ? -1 : 1;
+        if (component === 'y' && sign < 0) continue;
+        consider(shoulder(right[component] * sign, up[component] * sign, axis[component] * sign));
+      }
+    };
+    // For a centered view, slide along the wall before swinging around it.
+    if (!focus && !usable(best)) tryCorridor();
+    // Against a wall or under a low ceiling, try the free directions around
+    // the head before allowing the boom to collapse into the helmet.
+    for (const slope of [0.7, 1.1, 1.8, 3, 6]) {
+      if (preferred(best) && best.limit >= 1.5 && best.slope <= 1.5) break;
+      if (camera.aspect < 1) consider(shoulder(0, slope));
+      consider(shoulder(slope, 0));
+      consider(shoulder(-slope, 0));
+      if (camera.aspect >= 1) consider(shoulder(0, slope));
+    }
+    if (!preferred(best) || best.limit < 1.5 || best.slope > 1.5) tryCorridor();
+
+    // At the end of a covered passage the only free side may be in front
+    // of the player. Look back at the body if the aim point is behind the lens.
+    if (!usable(best)) {
+      const original = target;
+      const previous = best;
+      target = center;
+      for (const sign of [-1, 1]) {
+        for (const component of ['x', 'z'] as const) {
+          consider(shoulder(right[component] * sign, up[component] * sign, axis[component] * sign));
+        }
+      }
+      if (!usable(best)) {
+        best = previous;
+        target = original;
+      }
+    }
+    if (this.arm) {
+      const offset = this.cameraOffset
+        .clone()
+        .lerp(best.offset, 1 - Math.exp(-14 * dt))
+        .normalize();
+      for (let i = 0; i < 4 && offset.distanceToSquared(best.offset) > 1e-6; i++) {
+        const slide = probe(offset, best.limit);
+        // Slide as far as possible without crossing a wall or losing the target.
+        if (
+          slide.clear &&
+          slide.bodyClear &&
+          !slide.obscured &&
+          slide.slope <= Math.max(1.2, best.slope + 0.2) &&
+          slide.length >= Math.min(minArm, best.length) &&
+          slide.length >= best.length - 0.05 &&
+          (!best.clearsHelmet || slide.clearsHelmet)
+        ) {
+          best = slide;
+          break;
+        }
+        offset.lerp(best.offset, 0.5).normalize();
+      }
+    }
+    // With no interactable target, move the convergence point along the
+    // eye ray instead of using a near-180° lens beside a wall. Never move
+    // a real block or mob off the crosshair.
+    if (focus?.virtual && target === focus.point && best.slope > 1.25) {
+      const candidate = new THREE.Vector3();
+      const sight = new THREE.Vector3();
+      for (let distance = reach * 0.8; distance >= 0.5; distance *= 0.8) {
+        candidate.copy(eye).addScaledVector(dir, distance);
+        sight.subVectors(candidate, best.position);
+        const slope = framing(best.position, sight);
+        if (slope >= best.slope) continue;
+        if (
+          raycastVoxel(this.world, this.blocks, best.position, sight, sight.length(), { solidOnly: true }).hit
+        )
+          continue;
+        target = candidate.clone();
+        best.slope = slope;
+        if (slope <= 1.25) break;
+      }
+    }
+    this.cameraOffset.copy(best.offset);
+    this.arm = best.length;
+    camera.position.copy(best.position);
+    camera.up.copy(up);
+    camera.lookAt(target);
+    camera.up.set(0, 1, 0);
+    return Number.isFinite(best.slope) ? THREE.MathUtils.radToDeg(2 * Math.atan(best.slope)) : 72;
+  }
+
+  resetCamera() {
+    this.cameraMode = undefined;
+    this.arm = 0;
+  }
+
+  updateCamera(camera: THREE.PerspectiveCamera, dt = 1 / 60, focus?: CameraFocus) {
+    const p = this.state;
+    if (this.cameraMode !== p.cameraMode) {
+      this.arm = 0;
+      camera.fov = 72;
+      this.cameraMode = p.cameraMode;
+    }
+    let minFov = 0;
+    if (p.cameraMode === 'first_person') {
+      camera.position.copy(this.getEyePosition());
+      camera.rotation.set(p.pitch, p.yaw, 0, 'YXZ');
+    } else {
+      minFov = this.thirdPerson(camera, dt, focus);
     }
     camera.fov = THREE.MathUtils.damp(
       camera.fov,
@@ -374,6 +607,7 @@ export class PlayerController {
       7,
       dt
     );
+    camera.fov = Math.max(camera.fov, minFov);
     camera.updateProjectionMatrix();
   }
   dispose() {

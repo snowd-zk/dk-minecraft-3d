@@ -126,6 +126,7 @@ class Client {
   }
   close() {
     this.modals.close();
+    this.game.resetCamera();
     this.hud.root.hidden = !this.playing;
     this.controls.reset();
     this.last = 0;
@@ -195,6 +196,8 @@ class Client {
       },
       state: () => ({
         playing: this.playing,
+        modelVisible: g().model.root.visible,
+        cameraDist: this.view.camera.position.distanceTo(g().controller.getEyePosition()),
         modal: this.modals.current?.modal,
         player: structuredClone(g().player),
         biome: g().biome.id,

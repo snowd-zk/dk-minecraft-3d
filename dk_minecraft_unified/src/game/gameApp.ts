@@ -30,10 +30,10 @@ import { CraftingSystem } from '../systems/craftingSystem';
 import { TradingSystem } from '../systems/tradingSystem';
 import { ProfileBridge } from '../persistence/profileBridge';
 import { WorldStorage } from '../persistence/worldStorage';
-import { PlayerController, type PlayerInput } from '../engine/playerController';
+import { PlayerController, type CameraFocus, type PlayerInput } from '../engine/playerController';
 import { PlayerModel } from '../engine/playerModel';
 import type { SceneManager } from '../engine/sceneManager';
-import { raycastVoxel } from '../engine/raycaster';
+import { blocksCamera, raycastVoxel } from '../engine/raycaster';
 import { PassiveAnimal, animals } from '../entities/mobs/passiveAnimals';
 
 export type StartOptions = {
@@ -140,6 +140,8 @@ export class GameApp {
   private hunger = 0;
   private attackDelay = 0;
   private lastAttack = false;
+  private cameraInsideHead = false;
+  private lastView?: PlayerState['cameraMode'];
   private unbreakableDelay = 0;
   private lastBiome = '';
   private queue: [number, number][] = [];
@@ -242,7 +244,18 @@ export class GameApp {
     this.controller = new PlayerController(p, this.world, blocks, {
       bus: this.bus,
       particles: this.mobs.particles,
-      consumeRocket: () => this.consume('firework_rocket')
+      consumeRocket: () => this.consume('firework_rocket'),
+      cameraObstacles: () =>
+        this.mobs
+          .getMobsInRadius(p, 7, p.dimension)
+          .filter((m) => m.mesh?.visible)
+          .map(
+            ({ x, y, z, radius, height }) =>
+              new THREE.Box3(
+                new THREE.Vector3(x - radius, y, z - radius),
+                new THREE.Vector3(x + radius, y + height, z + radius)
+              )
+          )
     });
     this.bus.on('dimension:request_travel', (req) => {
       this.nextTravel = req;
@@ -351,7 +364,13 @@ export class GameApp {
         }
     return null;
   }
+  resetCamera() {
+    this.controller.resetCamera();
+    this.lastView = undefined;
+    this.cameraInsideHead = false;
+  }
   private land(req: Travel) {
+    this.resetCamera();
     const w = this.world,
       p = this.player,
       dim = w.dimensions.get(req.targetDimension)!;
@@ -812,48 +831,40 @@ export class GameApp {
     this.stream();
     this.model.update(dt, p, this.held);
     this.model.fpRoot.scale.setScalar(Math.min(1, 0.45 + 0.55 * view.camera.aspect));
-    this.controller.updateCamera(view.camera, dt);
+    let focus: CameraFocus | undefined;
+    if (!this.preview && p.cameraMode === 'third_back') {
+      const { origin, dir, hit, mob, limit } = this.aim();
+      // Aim at interactable plants without lifting the arm as we walk through them.
+      // An 8 m virtual focus can be behind a wall beyond mining reach.
+      // Clip only that fallback ray, without extending interaction distance.
+      const reach = mob
+        ? limit
+        : hit.hit
+          ? hit.distance
+          : raycastVoxel(this.world, this.content.blocks, origin, dir, 8, { solidOnly: true }).distance;
+      focus = {
+        point: origin.addScaledVector(dir, reach),
+        virtual: !mob && !hit.hit,
+        raiseForCloseTarget: !!mob || (hit.hit && blocksCamera(this.content.blocks, hit.blockId))
+      };
+    }
+    if (this.lastView !== p.cameraMode) {
+      this.cameraInsideHead = false;
+      this.lastView = p.cameraMode;
+    }
+    this.controller.updateCamera(view.camera, dt, focus);
     if (this.preview) {
       this.model.root.visible = false;
       const angle = 0.65 + Math.sin(performance.now() * 0.00014) * 0.37;
       view.camera.position.set(7 + Math.sin(angle) * 26, 69, 7 - Math.cos(angle) * 26);
       view.camera.lookAt(view.camera.aspect > 1 ? 17 : 7, 64, 9);
       view.setTarget(null);
-    } else if (p.cameraMode === 'third_back') {
-      // Put the view above the shoulder and converge on the eye ray's actual target.
-      const camera = view.camera,
-        { origin, dir, hit, mob, limit } = this.aim();
-      const reach = mob ? limit : hit.hit ? hit.distance : 8;
-      const arm = camera.position.distanceTo(origin);
-      const right = new THREE.Vector3(Math.cos(p.yaw), 0, -Math.sin(p.yaw));
-      const up = new THREE.Vector3().crossVectors(right, dir);
-      // Clear the helmet and swinging arm when aiming at the ground near our feet.
-      const down = THREE.MathUtils.smoothstep(-p.pitch, 0.35, 1.1);
-      const boom = camera.position
-        .clone()
-        .sub(origin)
-        .addScaledVector(right, arm * (Math.min(0.44, 0.3 * camera.aspect) + 0.26 * down))
-        .addScaledVector(up, arm * ((camera.aspect < 0.85 ? 0.4 : 0.24) + 0.4 * down));
-      const wall = raycastVoxel(this.world, this.content.blocks, origin, boom, boom.length());
-      camera.position
-        .copy(origin)
-        .addScaledVector(boom.normalize(), Math.max(0.02, wall.distance - (wall.hit ? 0.17 : 0)));
-      const focus = origin.clone().addScaledVector(dir, reach);
-      const sight = focus.clone().sub(camera.position);
-      // A clear boom does not guarantee a clear line from the shoulder to the target.
-      const front = raycastVoxel(this.world, this.content.blocks, camera.position, sight, sight.length() + 1e-5);
-      const sameBlock = hit.hit && front.hit && front.x === hit.x && front.y === hit.y && front.z === hit.z;
-      const obstructed = mob || !hit.hit ? front.hit && front.distance < sight.length() : !sameBlock;
-      if (obstructed) {
-        // The controller already checked the centered boom for collisions.
-        camera.position.copy(origin).addScaledVector(dir, -arm);
-        this.model.root.visible = false;
-      } else {
-        const clearance = new THREE.Ray(camera.position, sight.normalize()).distanceToPoint(origin);
-        if (wall.distance < 1.35 || clearance < 0.55) this.model.root.visible = false;
-      }
-      camera.lookAt(focus);
-    } else if (p.cameraMode === 'first_person' && view.camera.aspect < 1) {
+    } else if (p.cameraMode !== 'first_person') {
+      const distance = view.camera.position.distanceTo(this.controller.getEyePosition());
+      if (distance < 0.52) this.cameraInsideHead = true;
+      else if (distance > 0.68) this.cameraInsideHead = false;
+      this.model.root.visible = !this.cameraInsideHead;
+    } else if (view.camera.aspect < 1) {
       this.model.fpRoot.position.x *= view.camera.aspect * 0.75;
       this.model.fpRoot.rotation.z += 0.48;
     }

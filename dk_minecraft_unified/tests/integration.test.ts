@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import { SceneManager } from '../src/engine/sceneManager';
 import { raycastVoxel } from '../src/engine/raycaster';
 import { it, expect, afterEach, vi } from 'vitest';
@@ -468,7 +469,7 @@ it('keeps the center ray on the mined voxel at 1–5 cells even beside a wall', 
         camera.getWorldDirection(camera.position.clone()), 10);
       expect(ray).toMatchObject({ hit: true, x: 0, y: 55, z: -n, blockId: B.RED_BRICK });
       expect(g.aim().hit).toMatchObject({ hit: true, x: 0, y: 55, z: -n, blockId: B.RED_BRICK });
-      if (n === 1 || n === 5) expect(g.model.root.visible).toBe(false);
+      expect(g.model.root.visible).toBe(mode === 'third_back');
       for (let i = 0; i < 4; i++) g.tick(0.016, {}, true, true);
       expect(g.world.getBlock(0, 55, -n)).toBe(B.AIR);
       expect(target.mock.lastCall?.[0]?.hit).toBe(false);
@@ -508,4 +509,376 @@ it('breaks stone while holding slot 8 and explains the missing tool without awar
   expect(g.world.getBlock(0, 55, -1)).toBe(B.AIR);
   expect(g.mobs.drops.listInDimension('overworld')).toHaveLength(0);
   expect(toast).toHaveBeenCalledWith({ text: expect.stringContaining('곡괭이') });
+});
+
+function cameraRig(dimension = 'overworld') {
+  const content = new GameContent();
+  const view = new SceneManager(undefined, content.atlas);
+  const g = new GameApp(content, { ...start, dimension }, undefined, undefined, view);
+  sessions.push(g);
+  // Keep the loaded chunks and use real camera, player model and targeting code.
+  vi.spyOn(g, 'stream').mockImplementation(() => {});
+  if (dimension === 'overworld') {
+    Object.assign(g.player, { x: 0.5, y: 85, z: 0.5, pitch: 0, yaw: 0 });
+    g.world.setBlock(0, 84, 0, B.STONE);
+  }
+  view.resize(1280, 800, 1);
+  const camera = view.camera;
+  const frame = () => {
+    g.render(1 / 60);
+    camera.updateMatrixWorld();
+    const eye = g.controller.getEyePosition();
+    const projected = eye.clone().project(camera);
+    const pivot = g.model.root.children[0].getWorldPosition(new THREE.Vector3());
+    const body = pivot.clone().project(camera);
+    const label = JSON.stringify({
+      mode: g.player.cameraMode,
+      yaw: g.player.yaw,
+      pitch: g.player.pitch,
+      camera: camera.position,
+      eye,
+      projected,
+      body,
+      fov: camera.fov
+    });
+    expect(g.model.root.visible, label).toBe(true);
+    expect(
+      projected.toArray().every((v) => Math.abs(v) < 1),
+      label
+    ).toBe(true);
+    expect(Math.max(Math.abs(body.x), Math.abs(body.y)), label).toBeLessThan(0.6);
+    expect(Math.abs(body.z), label).toBeLessThan(1);
+    const line = pivot.sub(camera.position);
+    expect(
+      raycastVoxel(g.world, content.blocks, camera.position, line, line.length(), {
+        solidOnly: true
+      }).hit,
+      label
+    ).toBe(false);
+    const boom = camera.position.clone().sub(eye);
+    expect(
+      raycastVoxel(g.world, content.blocks, eye, boom, boom.length(), { solidOnly: true }).hit,
+      label
+    ).toBe(false);
+    if (g.player.cameraMode === 'third_back') {
+      const { origin, dir, mob, hit, limit } = g.aim();
+      let distance = mob ? limit : hit.hit ? hit.distance : 8;
+      if (!mob && !hit.hit) {
+        // In empty space verify convergence on the eye ray, including when
+        // the camera shortens its virtual focus to avoid severe distortion.
+        const forward = camera.getWorldDirection(new THREE.Vector3());
+        const normal = dir.clone().cross(forward);
+        if (normal.lengthSq() > 1e-12) {
+          distance = camera.position.clone().sub(origin).cross(forward).dot(normal) / normal.lengthSq();
+          expect(distance, label).toBeGreaterThanOrEqual(0.5 - 1e-7);
+          expect(distance, label).toBeLessThanOrEqual(8 + 1e-7);
+        }
+      }
+      const focus = origin.addScaledVector(dir, distance);
+      const sight = focus.clone().sub(camera.position);
+      const obstruction = raycastVoxel(
+        g.world,
+        content.blocks,
+        camera.position,
+        sight,
+        sight.length() - 1e-5,
+        { solidOnly: true }
+      );
+      expect(obstruction.hit, label).toBe(false);
+      const center = focus.project(camera);
+      expect(Math.hypot(center.x, center.y), label).toBeLessThan(1e-7);
+    }
+    return boom.length();
+  };
+  const centerHit = () =>
+    raycastVoxel(g.world, content.blocks, camera.position, camera.getWorldDirection(new THREE.Vector3()), 11);
+  return { g, view, camera, frame, centerHit };
+}
+
+for (const mode of ['third_back', 'third_front'] as const) {
+  it(`keeps a steady ${mode} arm through plants, crops, and torches then slides around a pillar`, () => {
+    const { g, view, frame } = cameraRig();
+    const p = g.player;
+    p.cameraMode = mode;
+    const distance = frame();
+    const restingOffset = view.camera.position.clone().sub(g.controller.getEyePosition());
+    for (const id of [B.TALL_GRASS, B.POPPY, B.WHEAT_CROP, B.CARROT_CROP, B.OAK_SAPLING, B.TORCH]) {
+      const z = mode === 'third_back' ? 1 : -1;
+      g.world.setBlock(0, 86, z, id, 3);
+      g.world.setBlock(0, 86, -z, id, 3);
+      for (let i = 0; i < 8; i++) {
+        p.x = 0.5 + 0.15 * Math.sin(i);
+        expect(frame()).toBeCloseTo(distance);
+        expect(
+          view.camera.position.clone().sub(g.controller.getEyePosition()).distanceTo(restingOffset)
+        ).toBeLessThan(1e-6);
+      }
+      g.world.setBlock(0, 86, z, B.AIR);
+      g.world.setBlock(0, 86, -z, B.AIR);
+    }
+    p.x = 0.5;
+    for (let y = 85; y <= 89; y++) g.world.setBlock(1, y, 0, B.RED_BRICK);
+    for (const pitch of [0, -0.75, -1.54, 0.75, 1.54]) {
+      p.pitch = pitch;
+      for (let i = 0; i <= 72; i++) {
+        p.yaw = (i * Math.PI) / 36;
+        frame();
+      }
+    }
+    view.dispose();
+  });
+
+  it(`hides ${mode} only inside a sealed cell and recovers on the first free frame`, () => {
+    const { g, view, camera, frame } = cameraRig();
+    g.player.cameraMode = mode;
+    frame();
+    for (let x = -1; x <= 1; x++)
+      for (let z = -1; z <= 1; z++)
+        for (let y = 85; y <= 87; y++) if (x || z || y === 87) g.world.setBlock(x, y, z, B.STONE);
+    g.render(1 / 60);
+    expect(camera.position.distanceTo(g.controller.getEyePosition())).toBeLessThan(0.52);
+    expect(g.model.root.visible).toBe(false);
+    g.player.x = 3.5;
+    expect(frame()).toBeGreaterThan(0.68);
+    view.dispose();
+  });
+}
+
+it('retains the previous visibility throughout the hysteresis band', () => {
+  const { g, view } = cameraRig();
+  const distances = [0.69, 0.53, 0.51, 0.53, 0.67, 0.69, 0.6];
+  const visible = distances.map((distance) => {
+    vi.spyOn(g.controller, 'updateCamera').mockImplementationOnce((camera) => {
+      camera.position.copy(g.controller.getEyePosition()).z += distance;
+    });
+    g.render(1 / 60);
+    return g.model.root.visible;
+  });
+  expect(visible).toEqual([true, true, false, false, false, true, true]);
+  view.dispose();
+});
+
+it('keeps the crosshair over the floor and off the helmet when aiming down', () => {
+  const { g, view, camera, frame, centerHit } = cameraRig();
+  for (let z = 0; z >= -3; z--) g.world.setBlock(0, 84, z, B.GRASS);
+  for (const pitch of [-1.54, -1.22, -0.9, -0.65]) {
+    g.player.pitch = pitch;
+    frame();
+    const hit = g.aim().hit;
+    expect(hit.distance).toBeLessThan(3);
+    expect(centerHit()).toMatchObject({ x: hit.x, y: 84, z: hit.z, blockId: B.GRASS });
+    g.model.root.updateMatrixWorld();
+    const ray = new THREE.Raycaster(camera.position, camera.getWorldDirection(new THREE.Vector3()));
+    // Looking straight down can intersect the boots on the targeted block.
+    expect(ray.intersectObject(g.model.root).some((h) => h.point.y >= g.player.y + 1.3)).toBe(false);
+  }
+  view.dispose();
+});
+
+it('preserves the aimed voxel through 64 third-person tap and hold combinations', () => {
+  const { g, view, camera, frame, centerHit } = cameraRig();
+  for (const wall of [false, true]) {
+    for (let y = 85; y <= 89; y++) g.world.setBlock(1, y, 0, wall ? B.RED_BRICK : B.AIR);
+    for (const tap of [true, false])
+      for (const id of [B.RED_BRICK, B.GRASS, B.OAK_LOG, B.STONE])
+        for (const n of [1, 2, 3, 5]) {
+          g.world.setBlock(0, 86, -n, id);
+          for (let i = 0; i < 60 && g.world.getBlock(0, 86, -n) === id; i++) {
+            frame();
+            g.model.root.updateMatrixWorld();
+            const ray = new THREE.Raycaster(camera.position, camera.getWorldDirection(new THREE.Vector3()));
+            const helmet = ray
+              .intersectObject(g.model.root)
+              .filter(
+                ({ object, point }) =>
+                  object.visible && point.y >= g.player.y + 1.38 && Math.abs(point.x - g.player.x) < 0.31
+              );
+            expect(helmet).toHaveLength(0);
+            const target = { hit: true, x: 0, y: 86, z: -n, blockId: id };
+            expect(g.aim().hit).toMatchObject(target);
+            expect(centerHit()).toMatchObject(target);
+            g.tick(0.05, {}, true, tap || i === 0);
+            if (tap) g.tick(0.05);
+          }
+          expect(g.world.getBlock(0, 86, -n)).toBe(B.AIR);
+          g.tick(0.05);
+        }
+  }
+  view.dispose();
+});
+
+it('stays visible through crimson vines and fungus and keeps the piglin targeted inside the bastion', () => {
+  const { g, view, frame } = cameraRig('nether');
+  const p = g.player;
+  Object.assign(p, { x: -24.5, y: 46, z: 4.5, yaw: 0, pitch: 0 });
+  expect(g.biome.id).toBe('crimson_forest');
+  for (let z = 3; z <= 7; z++) {
+    g.world.setBlock(-25, 46, z, B.CRIMSON_FUNGUS);
+    g.world.setBlock(-25, 47, z, B.WEEPING_VINES);
+  }
+  for (const mode of ['third_front', 'third_back'] as const) {
+    p.cameraMode = mode;
+    for (let i = 0; i < 60; i++) {
+      p.z = 4 + i / 30;
+      p.yaw = (i * Math.PI) / 30;
+      frame();
+    }
+  }
+  g.warp('nether_wastes');
+  Object.assign(p, { x: 56.5, y: 46, z: 20.5, yaw: 0, pitch: -0.25 });
+  expect(g.world.getBlock(56, 45, 20)).toBe(B.BLACKSTONE);
+  const mob = g.mobs.spawnMob('piglin', { x: p.x, y: p.y, z: p.z - 2 }, 'nether');
+  frame();
+  expect(g.aim().mob?.id).toBe(mob.id);
+  g.tick(0.016, {}, true, true);
+  expect(mob.hp).toBeLessThan(mob.maxHp);
+  frame();
+  view.dispose();
+});
+
+it('keeps both views on screen while turning in a one-block-wide tunnel', () => {
+  const { g, view, frame } = cameraRig();
+  view.resize(420, 860, 1);
+  const p = g.player;
+  for (let x = -3; x <= 3; x++)
+    for (let y = 85; y <= 87; y++)
+      for (let z = -4; z <= 4; z++) {
+        if (x || y === 87) g.world.setBlock(x, y, z, B.STONE);
+      }
+  for (const mode of ['third_back', 'third_front'] as const) {
+    p.cameraMode = mode;
+    for (const pitch of [0, -1.54, 1.54, -0.75, 0.75]) {
+      p.pitch = pitch;
+      for (let i = 0; i < 72; i++) {
+        p.yaw = (i * Math.PI) / 36;
+        frame();
+      }
+    }
+  }
+  view.dispose();
+});
+
+it('frames the moving body at extreme pitch and close targets in portrait, tablet and landscape', () => {
+  const { g, view, frame } = cameraRig();
+  const p = g.player;
+  for (let y = 85; y < 90; y++) g.world.setBlock(0, y, -1, B.RED_BRICK);
+  for (const [width, height] of [
+    [390, 844],
+    [1024, 768],
+    [1280, 800]
+  ]) {
+    view.resize(width, height, 1);
+    for (const mode of ['third_back', 'third_front'] as const) {
+      p.cameraMode = mode;
+      for (const pose of ['walk', 'sneak', 'jump', 'swim', 'glide']) {
+        Object.assign(p, {
+          isGliding: pose === 'glide',
+          isSneaking: pose === 'sneak',
+          inWater: pose === 'swim',
+          onGround: pose === 'walk' || pose === 'sneak',
+          y: pose === 'jump' ? 86.25 : 85,
+          vy: pose === 'jump' ? 4 : 0,
+          vz: pose === 'glide' ? -21 : 3
+        });
+        for (const z of [0.3, 0.8, 1.1, 1.5]) {
+          p.z = z;
+          for (const pitch of [0, -1.35, 1.35, -1.54, 1.54]) {
+            p.pitch = pitch;
+            for (let i = 0; i < 12; i++) {
+              p.yaw = (i * Math.PI) / 6;
+              frame();
+            }
+          }
+        }
+      }
+    }
+  }
+  view.dispose();
+}, 15000);
+
+it('resets the hidden band across camera switches, modal return, travel and respawn', () => {
+  const { g, view } = cameraRig();
+  const renderAt = (distance: number) => {
+    vi.spyOn(g.controller, 'updateCamera').mockImplementationOnce((camera) => {
+      camera.position.copy(g.controller.getEyePosition()).z += distance;
+    });
+    g.render(1 / 60);
+    return g.model.root.visible;
+  };
+  expect(renderAt(0.5)).toBe(false);
+  expect(g.controller.cycleCamera()).toBe('first_person');
+  expect(renderAt(0)).toBe(false);
+  expect(g.controller.cycleCamera()).toBe('third_front');
+  expect(renderAt(0.6)).toBe(true);
+  expect(renderAt(0.5)).toBe(false);
+  expect(g.controller.cycleCamera()).toBe('third_back');
+  expect(renderAt(0.6)).toBe(true);
+  expect(renderAt(0.5)).toBe(false);
+  g.resetCamera();
+  expect(renderAt(0.6)).toBe(true);
+  expect(renderAt(0.5)).toBe(false);
+  g.travel('nether');
+  expect(renderAt(0.6)).toBe(true);
+  expect(renderAt(0.5)).toBe(false);
+  g.player.hp = 0;
+  g.tick(0.016);
+  expect(g.player.dimension).toBe('overworld');
+  expect(renderAt(0.6)).toBe(true);
+  view.dispose();
+});
+
+it('does not lose the player against a bastion wall when the next wall is outside mining reach', () => {
+  const { g, view, camera, frame } = cameraRig('nether');
+  view.resize(1024, 768, 1);
+  g.warp('nether_wastes');
+  Object.assign(g.player, { x: 56.69, y: 46, z: 20.508, pitch: 0, yaw: 0 });
+  expect(g.aim().hit.hit).toBe(false);
+  for (let i = 0; i <= 36; i++) {
+    g.player.yaw = (i * Math.PI) / 18;
+    g.player.pitch = 0.55 * Math.sin(g.player.yaw);
+    frame();
+    if (i === 9) expect(camera.fov).toBeLessThan(120);
+  }
+  view.dispose();
+});
+
+it('keeps the torso sight line away from a piglin between the camera and player', () => {
+  const { g, view, camera, frame } = cameraRig('nether');
+  view.resize(1024, 768, 1);
+  Object.assign(g.player, { x: -25.061, y: 46, z: 4.306, yaw: (5 * Math.PI) / 6, pitch: 0.1 });
+  const mob = g.mobs.spawnMob('piglin', { x: -24.903, y: 46, z: 1.926 }, 'nether');
+  const box = new THREE.Box3(
+    new THREE.Vector3(mob.x - mob.radius, mob.y, mob.z - mob.radius),
+    new THREE.Vector3(mob.x + mob.radius, mob.y + mob.height, mob.z + mob.radius)
+  );
+  frame();
+  const pivot = g.model.root.children[0].getWorldPosition(new THREE.Vector3());
+  const ray = new THREE.Ray(pivot, camera.position.clone().sub(pivot).normalize());
+  const hit = ray.intersectBox(box, new THREE.Vector3());
+  expect(hit && hit.distanceTo(pivot) < camera.position.distanceTo(pivot)).toBeFalsy();
+  view.dispose();
+});
+
+it('keeps a view in a blind alley with only the opposite end open', () => {
+  const { g, view, camera } = cameraRig();
+  for (let x = -1; x <= 1; x++)
+    for (let y = 85; y <= 87; y++)
+      for (let z = -4; z <= 1; z++) if (x || y === 87 || z === 1) g.world.setBlock(x, y, z, B.STONE);
+  for (const mode of ['third_back', 'third_front'] as const) {
+    g.player.cameraMode = mode;
+    for (let i = 0; i < 36; i++) {
+      g.player.yaw = (i * Math.PI) / 18;
+      g.render(1 / 60);
+      camera.updateMatrixWorld();
+      const pivot = g.model.root.children[0].getWorldPosition(new THREE.Vector3());
+      expect(g.model.root.visible, mode + i).toBe(true);
+      expect(
+        pivot
+          .project(camera)
+          .toArray()
+          .every((v) => Math.abs(v) < 1)
+      ).toBe(true);
+    }
+  }
+  view.dispose();
 });

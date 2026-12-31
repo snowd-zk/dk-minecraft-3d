@@ -330,6 +330,35 @@ describe('world', () => {
     c.dispose();
     expect(c.opaqueMesh).toBeNull();
   });
+  it('passes camera rays through decorations without changing interaction hits', () => {
+    const w = make();
+    const origin = { x: 0.5, y: 60.01, z: 0.5 },
+      dir = { x: 0, y: 0, z: 1 };
+    w.setBlock(0, 60, 2, B.STONE);
+    for (const id of [
+      B.TALL_GRASS,
+      B.POPPY,
+      B.WEEPING_VINES,
+      B.CRIMSON_FUNGUS,
+      B.TORCH,
+      B.WHEAT_CROP,
+      B.CARROT_CROP,
+      B.OAK_SAPLING,
+      B.CARPET_RED,
+      B.REDSTONE_DUST,
+      B.PRESSURE_PLATE,
+      B.LEVER
+    ]) {
+      w.setBlock(0, 60, 1, id);
+      expect(raycastVoxel(w, w.blocks, origin, dir, 3).blockId).toBe(id);
+      expect(raycastVoxel(w, w.blocks, origin, dir, 3, { solidOnly: true })).toMatchObject({
+        hit: true,
+        blockId: B.STONE,
+        z: 2,
+        distance: 1.5
+      });
+    }
+  });
   it('raycasts in metric units through water, partial blocks and negative coordinates', () => {
     const w = make();
     w.setBlock(-2, 60, 2, B.STONE);

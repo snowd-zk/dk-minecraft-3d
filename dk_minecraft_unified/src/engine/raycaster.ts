@@ -2,12 +2,18 @@ import type { WorldAccess, Vec3, RaycastHit } from '../core/contracts';
 import type { BlockRegistry } from '../core/registries';
 import { shapeBoxes } from '../world/chunkMesher';
 
+// Carpet supports feet in the physics registry, but shouldn't stop a camera.
+export function blocksCamera(blocks: BlockRegistry, id: number) {
+  return blocks.isSolid(id) && blocks.get(id).shape !== 'carpet';
+}
+
 export function raycastVoxel(
   world: WorldAccess,
   blocks: BlockRegistry,
   origin: Vec3,
   dir: Vec3,
-  maxDist: number
+  maxDist: number,
+  options?: { solidOnly?: boolean }
 ): RaycastHit {
   const miss: RaycastHit = {
     hit: false,
@@ -32,7 +38,7 @@ export function raycastVoxel(
   while (travel <= maxDist) {
     const [x, y, z] = cell,
       id = world.getBlock(x, y, z);
-    if (id && !blocks.isLiquid(id)) {
+    if (id && !blocks.isLiquid(id) && (!options?.solidOnly || blocksCamera(blocks, id))) {
       let hit: RaycastHit | undefined;
       for (const box of shapeBoxes(blocks.get(id), world.getMeta(x, y, z), world, x, y, z, blocks)) {
         let near = -Infinity,

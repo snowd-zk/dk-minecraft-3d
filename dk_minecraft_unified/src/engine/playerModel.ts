@@ -1,3 +1,4 @@
+import { pivotHeight } from './playerPose';
 import * as THREE from 'three';
 import type { PlayerState, ArmorSlot, ItemId } from '../core/contracts';
 import { ItemRegistry } from '../core/registries';
@@ -208,7 +209,7 @@ export class PlayerModel {
     this.fpRoot.visible = !this.root.visible;
     this.root.position.set(p.x, p.y, p.z);
     this.root.rotation.y = p.yaw;
-    this.pivot.position.y = p.isGliding ? 0.46 : p.isSneaking ? 0.71 : 0.92;
+    this.pivot.position.y = pivotHeight(p);
     this.pivot.rotation.x = p.isGliding ? p.pitch - Math.PI / 2 : p.isSneaking ? -0.25 : 0;
     this.head.rotation.x = p.isGliding ? 1.22 : p.pitch * 0.85;
     this.slots.forEach((slot, i) => {
