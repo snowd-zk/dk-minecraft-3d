@@ -1,5 +1,7 @@
 import type * as THREE from 'three';
 import {
+  CORE_BLOCKS as B,
+  DIFFICULTY_RANK,
   type DimensionId,
   type EventBus,
   type PlayerState,
@@ -19,6 +21,28 @@ import { EnderDragonEntity } from './mobs/enderDragon';
 import { Piglin, triggerPiglinPackAggro } from './mobs/piglin';
 import { above, distance, safeLanding, visible } from './shared';
 
+const encounters: Record<string, readonly [string, number, number, MobData?][]> = {
+  ocean_monument: [
+    ['guardian', 0, 1],
+    ['guardian', 3, 1]
+  ],
+  shipwreck: [
+    ['tropical_fish', 1, 1],
+    ['squid', -2, 1]
+  ],
+  igloo: [
+    ['snow_golem', 0, 0],
+    ['polar_bear', 3, 0],
+    ['polar_bear', 4, 0, { isBaby: true }]
+  ],
+  pyramid: [['skeleton', 0, 0]],
+  cherry_shrine: [
+    ['bee', -1, 2],
+    ['bee', 1, 2]
+  ],
+  soul_fossil: [['ghast', 0, 5]]
+};
+const aquatic = new Set(['guardian', 'tropical_fish', 'squid']);
 export interface MobManagerOptions {
   registry?: MobRegistry;
   eventBus?: EventBus;
@@ -52,6 +76,7 @@ export class MobManager {
   private time = 0;
   private nextNightSpawn = 0;
   private lastNight?: boolean;
+  private submerged = false;
   private adapter?: SpawnAdapter;
   private hadBossBar = false;
   private lastHurtCooldown?: number;
@@ -95,6 +120,14 @@ export class MobManager {
         const witnesses = this.getMobsInRadius(p, 18, p.dimension).filter((m) => m instanceof Piglin);
         if (witnesses.length) triggerPiglinPackAggro(ctx, p, 'gold_mine');
       }),
+      this.eventBus.on('mob:killed', ({ dimension, byPlayer }) => {
+        const player = this.ctx?.player;
+        // GameApp already awards 3 XP per kill. Apply only the hard-mode bonus.
+        if (player?.difficulty === 'hard' && byPlayer && player.dimension === dimension) {
+          player.xp += 1.5;
+          player.level = Math.floor(player.xp / 100);
+        }
+      }),
       this.eventBus.on('player:slept', () => {
         const ctx = this.ctx;
         if (!ctx || ctx.world.dimension !== 'overworld') return;
@@ -116,6 +149,7 @@ export class MobManager {
     if (this.activeDimension === dim) return;
     if (this.activeDimension === 'end') this.hideBossBar();
     this.activeDimension = dim;
+    this.submerged = false;
     this.lastNight = undefined;
     this.combat.clearProjectiles();
     this.ctx = undefined;
@@ -173,7 +207,13 @@ export class MobManager {
       countNearby,
       spawnPack: (rule, count, pos, dim) => {
         const def = this.registry.get(rule.mobType);
-        if (!def || (!def.spawnInPeaceful && getDifficulty() === 'peaceful')) return;
+        const difficulty = getDifficulty();
+        if (
+          !def ||
+          (!def.spawnInPeaceful && difficulty === 'peaceful') ||
+          DIFFICULTY_RANK[difficulty] < DIFFICULTY_RANK[rule.minDifficulty ?? 'peaceful']
+        )
+          return;
         const max = Math.min(count, rule.maxPack, rule.maxPerArea - countNearby(def.type, pos, dim));
         for (let i = 0; i < max; i++) {
           const m = this.spawnMob(
@@ -181,7 +221,7 @@ export class MobManager {
             { x: pos.x + (i % 2), y: pos.y, z: pos.z + Math.floor(i / 2) },
             dim
           );
-          if (i) this.pendingGround.add(m);
+          if (i && !aquatic.has(m.type) && m.type !== 'bee' && m.type !== 'ghast') this.pendingGround.add(m);
         }
       }
     };
@@ -198,7 +238,7 @@ export class MobManager {
     if (!adapter || world.dimension !== 'overworld' || difficulty === 'peaceful') return;
     if (this.lastNight === isNight && this.time < this.nextNightSpawn) return;
     this.lastNight = isNight;
-    this.nextNightSpawn = this.time + 7 + Math.random() * 2;
+    this.nextNightSpawn = this.time + (isNight && difficulty === 'hard' ? 5.5 : 7 + Math.random() * 2);
     const start = Math.random() * Math.PI * 2;
     for (let i = 0; i < 12; i++) {
       const a = start + (i * Math.PI) / 6;
@@ -224,7 +264,7 @@ export class MobManager {
               r.weight > 0 &&
               r.timeOfDay !== 'day' &&
               (!r.surfaceOnly || y === world.getSurfaceY(x, z) + 1) &&
-              (r.minDifficulty !== 'normal' || difficulty === 'normal') &&
+              DIFFICULTY_RANK[difficulty] >= DIFFICULTY_RANK[r.minDifficulty ?? 'peaceful'] &&
               adapter.countNearby(r.mobType, player, world.dimension) + r.minPack <= r.maxPerArea &&
               adapter.countNearby(r.mobType, p, world.dimension) + r.minPack <= r.maxPerArea
           );
@@ -241,13 +281,47 @@ export class MobManager {
       }
     }
   }
-  private markers({ world, blocks, isNight, difficulty }: MobUpdateContext) {
-    for (const m of world.getMarkers()) {
+  private markers(ctx: MobUpdateContext) {
+    const { world, blocks, isNight, difficulty } = ctx;
+    const markers = world.getMarkers();
+    for (const m of markers) {
       if (m.dimension !== world.dimension) continue;
       const key = m.dimension + '/' + m.id;
       if (this.handled.has(key)) continue;
       const pos = { x: Math.floor(m.x) + 0.5, y: m.y, z: Math.floor(m.z) + 0.5 };
-      if (m.type === 'villager_spawn') this.spawnMob('villager', pos, m.dimension, m.data);
+      if (Object.hasOwn(encounters, m.type)) {
+        let handled = false;
+        for (const [type, dx, dy, data] of encounters[m.type]) {
+          // Prefer the biome's authored pack over a fallback at the landmark.
+          if (
+            markers.some(
+              (pack) =>
+                pack.dimension === m.dimension &&
+                pack.type === 'mob_pack' &&
+                pack.data?.mobType === type &&
+                distance(pack, m) <= 28
+            )
+          ) {
+            handled = true;
+            continue;
+          }
+          const def = this.registry.get(type);
+          if (!def || (difficulty === 'peaceful' && !def.spawnInPeaceful)) continue;
+          let spot = { ...pos, x: pos.x + dx, y: pos.y + dy };
+          if (aquatic.has(type)) {
+            for (const offset of [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, 6, 7, 8]) {
+              const y = Math.floor(spot.y) + offset;
+              if (world.getBlock(Math.floor(spot.x), y, Math.floor(spot.z)) === B.WATER) {
+                spot.y = y;
+                break;
+              }
+            }
+          } else if (type !== 'ghast' && type !== 'bee') spot = safeLanding(ctx, spot) ?? spot;
+          this.spawnMob(type, spot, m.dimension, data);
+          handled = true;
+        }
+        if (!handled) continue;
+      } else if (m.type === 'villager_spawn') this.spawnMob('villager', pos, m.dimension, m.data);
       else if (m.type === 'star_seed') {
         if (this.starSeedsCollected.has(m.id)) continue;
         if (!this.drops.listInDimension(m.dimension).some((d) => d.markerId === m.id))
@@ -292,6 +366,7 @@ export class MobManager {
   }
   private damagePlayer(p: PlayerState, amount: number, source: string) {
     if (p.gameMode === 'creative' || p.difficulty === 'peaceful' || p.hurtCooldown > 0 || p.hp <= 0) return;
+    if ((p.fireResistanceTimer ?? 0) > 0 && (source === 'ghast' || source === 'fireball')) return;
     let armor = 0;
     for (const id of Object.values(p.equipment))
       if (typeof id === 'string') armor += this.items.get(id)?.armorDefense ?? 0;
@@ -299,7 +374,7 @@ export class MobManager {
       amount *
       ((p.regenTimer ?? 0) > 0 ? 0.5 : 1) *
       (1 - Math.min(20, armor) * 0.04) *
-      (p.difficulty === 'easy' ? 0.65 : 1);
+      { easy: 0.65, normal: 1, hard: 1.45 }[p.difficulty];
     p.hp = Math.max(0, p.hp - damage);
     p.hurtCooldown = 0.6;
     this.eventBus.emit('player:damaged', { amount: damage, source });
@@ -358,11 +433,14 @@ export class MobManager {
           (m) => player.difficulty !== 'peaceful' || this.registry.get(m.type)?.spawnInPeaceful
         ),
       damagePlayer: (amount, source) => this.damagePlayer(player, amount, source),
+      isHostile: (type) => this.registry.get(type)?.hostile ?? false,
       shoot: (...args) => this.combat.shoot(...args),
       findGold: (p) => this.drops.findGold(p, dim, (drop) => visible(ctx, above(p, 1.5), above(drop, 0.1))),
       takeGold: (drop) => this.drops.takeGold(drop)
     };
     this.ctx = ctx;
+    if (player.submerged && !this.submerged) this.eventBus.emit('codex:unlocked', { key: 'underwater_dive' });
+    this.submerged = !!player.submerged;
     this.markers(ctx);
     this.spawnAtNight(ctx);
     const onIsland = dim === 'end' && Math.hypot(player.x, player.z) <= 100;

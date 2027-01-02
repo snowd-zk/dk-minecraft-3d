@@ -15,12 +15,17 @@ export type TileKey = string;
 export type MobTypeId = string;
 
 export type GameMode = 'survival' | 'creative';
-export type Difficulty = 'peaceful' | 'easy' | 'normal';
+export type Difficulty = 'peaceful' | 'easy' | 'normal' | 'hard';
+export const DIFFICULTY_RANK: Record<Difficulty, number> = { peaceful: 0, easy: 1, normal: 2, hard: 3 };
+export type PlayPreset = 'survival' | 'ocean' | 'builder' | 'boss_rush';
+export type WeatherKind = 'clear' | 'rain' | 'snow' | 'storm';
 export type CameraMode = 'third_back' | 'first_person' | 'third_front';
 export type ArmorSlot = 'helmet' | 'chestplate' | 'leggings' | 'boots';
-export type ToolKind = 'none' | 'axe' | 'pickaxe' | 'shovel' | 'hoe' | 'sword' | 'shears' | 'flint_and_steel';
+export type ToolKind =
+  'none' | 'axe' | 'pickaxe' | 'shovel' | 'hoe' | 'sword' | 'shears' | 'flint_and_steel' | 'trident' | 'wand';
 export type ToolTier = 'none' | 'wood' | 'stone' | 'iron' | 'gold' | 'diamond' | 'netherite';
-export type ArmorMaterial = 'none' | 'leather' | 'iron' | 'gold' | 'diamond' | 'netherite' | 'elytra';
+export type ArmorMaterial =
+  'none' | 'leather' | 'iron' | 'gold' | 'diamond' | 'netherite' | 'elytra' | 'turtle';
 
 export const CHUNK_SIZE = 16;
 export const CHUNK_HEIGHT = 128;
@@ -325,7 +330,8 @@ export interface BiomeAtmosphere {
   sunColor: string;
   sunIntensity: number;
   /** Optional ambient particle style */
-  particleStyle?: 'none' | 'spores_crimson' | 'ash' | 'embers' | 'end_dust' | 'fireflies' | 'snow' | 'petals';
+  particleStyle?:
+    'none' | 'spores_crimson' | 'ash' | 'embers' | 'end_dust' | 'fireflies' | 'snow' | 'petals' | 'bubbles';
   particleColor?: string;
   ambientSound?: 'overworld_day' | 'forest' | 'cavern' | 'nether_wastes' | 'crimson_forest' | 'end_void';
 }
@@ -366,6 +372,7 @@ export interface MobSpawnRule {
   timeOfDay?: 'any' | 'day' | 'night';
   minDifficulty?: Difficulty;
   surfaceOnly?: boolean;
+  aquatic?: boolean;
 }
 
 export interface WorldMarker {
@@ -381,6 +388,12 @@ export interface WorldMarker {
     | 'portal_ruin'
     | 'star_seed'
     | 'mob_pack'
+    | 'ocean_monument'
+    | 'shipwreck'
+    | 'igloo'
+    | 'pyramid'
+    | 'cherry_shrine'
+    | 'soul_fossil'
     | (string & {});
   dimension: DimensionId;
   x: number;
@@ -412,7 +425,12 @@ export interface StructureContext {
     block: BlockId | BlockKey,
     meta?: number
   ): void;
-  placeTree(wx: number, wy: number, wz: number, kind: 'oak' | 'birch' | 'crimson_fungus' | 'ember_cap'): void;
+  placeTree(
+    wx: number,
+    wy: number,
+    wz: number,
+    kind: 'oak' | 'birch' | 'crimson_fungus' | 'ember_cap' | 'spruce' | 'cherry' | 'palm'
+  ): void;
   addMarker(marker: Omit<WorldMarker, 'id' | 'dimension'>): void;
 }
 
@@ -431,6 +449,8 @@ export interface BiomeDefinition {
   previewColor: string;
   /** Optional teleport/warp hint coordinates if biome prefers a landmark region */
   landmarkCoord?: Vec3;
+  /** Apply this climate and spawn table to the landmark chunk and this many rings around it. */
+  landmarkChunkRadius?: number;
   climate: ClimateParams;
   atmosphere: BiomeAtmosphere;
   surface: BiomeSurfaceConfig;
@@ -508,6 +528,17 @@ export interface PlayerState {
   level: number;
   onGround: boolean;
   inWater: boolean;
+  /** Eye-level water, independent of wading or floating in a boat. */
+  submerged?: boolean;
+  oxygen?: number;
+  maxOxygen?: number;
+  waterBreathingTimer?: number;
+  fireResistanceTimer?: number;
+  nightVisionTimer?: number;
+  speedTimer?: number;
+  inBoat?: boolean;
+  keepInventory?: boolean;
+  playPreset?: PlayPreset;
   inLava: boolean;
   isGliding: boolean;
   isFlying: boolean;
@@ -625,6 +656,10 @@ export interface WorldSaveSnapshot {
   furnaces: Record<string, FurnaceState>;
   dragonDefeated: boolean;
   starSeedsCollected: string[];
+  playPreset?: PlayPreset;
+  weather?: WeatherKind;
+  achievements?: string[];
+  stats?: Record<string, number>;
   completedQuests?: string[];
   questProgress?: { id: string; count: number };
 }
@@ -662,9 +697,31 @@ export type SoundKind =
   | 'explosion'
   | 'level_up'
   | 'redstone'
-  | 'note';
+  | 'note'
+  | 'splash'
+  | 'bubbles'
+  | 'trident_throw'
+  | 'trident_riptide'
+  | 'potion'
+  | 'thunder'
+  | 'guardian_beam'
+  | 'ghast_cry'
+  | 'fireball'
+  | 'wand_build';
 
 export interface GameEventMap {
+  'weather:changed': { weather: WeatherKind };
+  'potion:drank': { itemId: ItemId };
+  'trident:riptide': Vec3;
+  'ghast:deflected': Vec3;
+  'builder:stamped': { blueprint: string; blocks: number };
+  'achievement:unlocked': {
+    id: string;
+    title: string;
+    tier: 'bronze' | 'silver' | 'gold' | 'legendary';
+    xp: number;
+  };
+  'boat:toggled': { inBoat: boolean };
   'block:broken': { x: number; y: number; z: number; blockId: BlockId; dimension: DimensionId; byPlayer: boolean; meta?: number };
   'block:placed': { x: number; y: number; z: number; blockId: BlockId; meta: number; dimension: DimensionId };
   'block:interact': { x: number; y: number; z: number; blockId: BlockId; dimension: DimensionId };

@@ -7,6 +7,7 @@ import { MagmaCube } from './mobs/magmaCube';
 import { Enderman } from './mobs/enderman';
 import { EndCrystalEntity, EnderDragonEntity } from './mobs/enderDragon';
 import { LanternTail, NightMonster } from './mobs/hostileOverworld';
+import { TropicalFish, Squid, Guardian, PolarBear, SnowGolem, Bee, Ghast } from './mobs/biomeMobs';
 
 export class MobRegistry {
   private entries = new Map<MobTypeId, MobDefinition>();
@@ -42,5 +43,12 @@ export function registerDefaultMobs(registry: MobRegistry) {
   add('zombie', '좀비', true, (p, d) => new NightMonster('zombie', p, d));
   add('skeleton', '스켈레톤', true, (p, d) => new NightMonster('skeleton', p, d));
   add('creeper', '크리퍼', true, (p, d) => new NightMonster('creeper', p, d));
+  add('tropical_fish', '열대어', false, (p, d) => new TropicalFish(p, d));
+  add('squid', '오징어', false, (p, d) => new Squid(p, d));
+  add('guardian', '가디언', true, (p, d) => new Guardian(p, d));
+  add('polar_bear', '북극곰', false, (p, d, data) => new PolarBear(p, d, data));
+  add('snow_golem', '스노우 골렘', false, (p, d) => new SnowGolem(p, d));
+  add('bee', '꿀벌', false, (p, d) => new Bee(p, d));
+  add('ghast', '가스트', true, (p, d) => new Ghast(p, d));
   return registry;
 }

@@ -1,3 +1,6 @@
+import { BuilderSystem, BLUEPRINTS } from '../src/systems/builderSystem';
+import { WeatherSystem } from '../src/systems/weatherSystem';
+import { AchievementSystem, ACHIEVEMENTS } from '../src/systems/achievementSystem';
 import { QUESTS, STORY_CHAPTERS, QuestSystem } from '../src/systems/questSystem';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { CORE_BLOCKS as B, type PlayerState, type WorldSaveSnapshot } from '../src/core/contracts';
@@ -836,10 +839,27 @@ it('rebuilds a broken seam before secondary edits even with a tiny frame budget'
 });
 
 describe('story progression', () => {
-  it('completes 15 ordered quests once across five chapters and restores partial and final progress', () => {
+  it('completes 24 ordered quests once across seven chapters and restores partial and final progress', () => {
     const { bus, p, game, w, inv, rs, blocks } = make();
-    expect(STORY_CHAPTERS).toHaveLength(5);
-    expect(QUESTS).toHaveLength(15);
+    expect(STORY_CHAPTERS).toHaveLength(7);
+    expect(QUESTS).toHaveLength(24);
+    expect(QUESTS.slice(0, 15).map((q) => q.id)).toEqual([
+      'logs',
+      'table',
+      'wool',
+      'bed',
+      'ore',
+      'smelt',
+      'farm',
+      'trade',
+      'ring',
+      'circuit',
+      'nether',
+      'barter',
+      'hunt',
+      'seed',
+      'dragon'
+    ]);
     let quests = new QuestSystem(bus, p);
     const celebrations: string[] = [];
     let levels = 0;
@@ -919,15 +939,35 @@ describe('story progression', () => {
     bus.emit('dragon:defeated', at);
     resume();
     bus.emit('dragon:defeated', at);
+    expect(quests.getCurrentQuest()?.id).toBe('ocean_visit');
+    const visit = (id: string) =>
+      bus.emit('biome:entered', { biome: { ...w.getBiomeAt(0, 0), dimension: p.dimension, id } });
+    p.dimension = 'overworld';
+    visit('warm_coral_ocean');
+    bus.emit('potion:drank', { itemId: 'water_breathing_potion' });
+    bus.emit('mob:killed', { ...at, mobType: 'guardian', byPlayer: false });
+    expect(quests.getCurrentQuest()?.id).toBe('guardian_slay');
+    bus.emit('mob:killed', { ...at, mobType: 'guardian', byPlayer: true });
+    resume();
+    visit('frozen_peaks');
+    visit('desert_pyramid');
+    visit('cherry_grove');
+    bus.emit('item:crafted', { itemId: 'swiftness_potion', recipeId: 'swiftness_potion', count: 1 });
+    visit('soul_sand_valley');
+    expect(quests.getCurrentQuest()?.id).toBe('soul_valley');
+    p.dimension = 'nether';
+    visit('soul_sand_valley');
+    bus.emit('ghast:deflected', at);
+    resume();
     expect(quests.getCurrentQuest()).toBeUndefined();
     expect(quests.getProgressSummary()).toMatchObject({
-      completed: 15,
+      completed: 24,
       percent: 100,
       completedQuests: QUESTS.map((q) => q.id)
     });
     expect(p.xp).toBe(QUESTS.reduce((sum, q) => sum + q.xp, 0));
-    expect(celebrations).toHaveLength(15);
-    expect(levels).toBe(15);
+    expect(celebrations).toHaveLength(24);
+    expect(levels).toBe(24);
   });
   it('accepts a birth instead of a mature crop', () => {
     const { p, bus } = make();
@@ -990,4 +1030,237 @@ it('recovers valid pending worlds independently of malformed, mismatched and sta
   await db.deleteWorlds(['valid', 'original']);
   await db.recoverPending();
   expect(await db.listWorlds()).toEqual([]);
+});
+
+describe('expansion systems', () => {
+  it.each([8, 13, 15])('resumes the v1 story at %i missions and keeps the expansion playable', (n) => {
+    const { bus, p, w } = make();
+    p.dimension = n === 8 ? 'overworld' : n === 13 ? 'nether' : 'end';
+    const quests = new QuestSystem(bus, p, {
+      version: 1,
+      completedQuests: QUESTS.slice(0, n).map((q) => q.id)
+    });
+    expect(quests.getCurrentQuest()?.id).toBe(QUESTS[n].id);
+    if (n !== 15) return;
+    const save = quests.snapshot();
+    expect(quests.getProgressSummary().percent).toBe(100);
+    quests.dispose();
+    const next = new QuestSystem(bus, p, { version: 1, ...structuredClone(save) });
+    expect(next.getCurrentQuest()?.id).toBe('ocean_visit');
+    p.dimension = 'overworld';
+    bus.emit('biome:entered', { biome: { ...w.getBiomeAt(0, 0), id: 'warm_coral_ocean' } });
+    bus.emit('codex:unlocked', { key: 'underwater_dive' });
+    expect(next.getProgressSummary()).toMatchObject({ completed: 17, total: 24 });
+    expect(next.snapshot().completedQuests).toEqual(QUESTS.slice(0, 17).map((q) => q.id));
+  });
+  it('applies all brushes and restores metadata, boundaries and ten operations', () => {
+    const { bus, w } = make();
+    const b = new BuilderSystem(bus);
+    w.setBlock(15, 80, 15, B.OAK_STAIRS, 3);
+    b.brush = 'floor_3x3';
+    expect(b.applyBrush(w, 15, 80, 15, B.GLASS)).toBe(9);
+    expect(w.getBlock(16, 80, 16)).toBe(B.GLASS);
+    expect(b.undo(make().w)).toBe(false);
+    expect(b.undo(w)).toBe(true);
+    expect(w.getBlock(15, 80, 15)).toBe(B.OAK_STAIRS);
+    expect(w.getMeta(15, 80, 15)).toBe(3);
+    b.brush = 'wall_3x3';
+    expect(b.applyBrush(w, 5, 80, 5, B.STONE, Math.PI / 2)).toBe(9);
+    expect(w.getBlock(5, 82, 4)).toBe(B.STONE);
+    expect(b.applyBrush(w, 5, 127, 5, B.STONE)).toBe(0);
+    expect(b.undo(w)).toBe(true);
+    b.brush = 'single';
+    for (let x = 0; x < 11; x++) expect(b.applyBrush(w, x, 80, 2, B.STONE)).toBe(1);
+    for (let i = 0; i < 10; i++) expect(b.undo(w)).toBe(true);
+    expect(b.undo(w)).toBe(false);
+    expect(w.getBlock(0, 80, 2)).toBe(B.STONE);
+    expect(w.getBlock(1, 80, 2)).toBe(B.AIR);
+  });
+  it.each(BLUEPRINTS)('stamps and reverses the entire $id blueprint', ({ id }) => {
+    const { bus, w } = make();
+    const stamped = vi.fn(),
+      sounds = vi.fn(),
+      b = new BuilderSystem(bus);
+    bus.on('builder:stamped', stamped);
+    bus.on('sound:play', sounds);
+    b.blueprint = id;
+    w.setBlock(5, 80, 5, B.BEDROCK);
+    const blocks = b.stampBlueprint(w, 5, 80, 5);
+    expect(blocks).toBeGreaterThan(20);
+    expect(w.getBlock(5, 80, 5)).toBe(B.BEDROCK);
+    expect(stamped).toHaveBeenCalledWith({ blueprint: id, blocks });
+    expect(sounds).toHaveBeenCalledWith({ kind: 'wand_build' });
+    expect(b.undo(w)).toBe(true);
+    expect(w.getBlock(5, 80, 6)).toBe(B.AIR);
+    expect(stamped).toHaveBeenCalledTimes(1);
+  });
+  it('cycles local weather, suppresses desert and dimension precipitation and emits thunder', () => {
+    const { w, bus } = make();
+    const weather = new WeatherSystem(bus, () => 0.25);
+    const b = w.getBiomeAt(0, 0),
+      change = vi.fn(),
+      sound = vi.fn();
+    bus.on('weather:changed', change);
+    bus.on('sound:play', sound);
+    expect(weather.update(100, b)).toBe('rain');
+    expect(weather.update(75, b)).toBe('storm');
+    expect(sound).toHaveBeenCalledWith({ kind: 'thunder' });
+    expect(weather.update(1, { ...b, climate: { ...b.climate, temperature: -0.3 } })).toBe('snow');
+    expect(change).toHaveBeenLastCalledWith({ weather: 'snow' });
+    expect(weather.getEffectiveWeather({ ...b, id: 'desert_pyramid' })).toBe('clear');
+    for (const dimension of ['nether', 'end']) expect(weather.update(10, { ...b, dimension })).toBe('clear');
+    expect(sound).toHaveBeenCalledOnce();
+    weather.setWeather('clear');
+    expect(weather.update(0, b)).toBe('clear');
+  });
+  it('awards all 28 achievements once, including partial save progress and rank changes', () => {
+    const { bus, p, w } = make();
+    const system = new AchievementSystem(p).bind(bus);
+    const awards = vi.fn();
+    bus.on('achievement:unlocked', awards);
+    expect(ACHIEVEMENTS).toHaveLength(28);
+    expect(
+      ['explore', 'ocean', 'combat', 'builder', 'master'].map(
+        (c) => ACHIEVEMENTS.filter((a) => a.category === c).length
+      )
+    ).toEqual([6, 5, 7, 5, 5]);
+    const ranks = new Set([system.getRankTitle()]);
+    bus.on('achievement:unlocked', () => ranks.add(system.getRankTitle()));
+    const pt = { x: 0, y: 80, z: 0, dimension: 'overworld' };
+    const kill = (mobType: string) => bus.emit('mob:killed', { ...pt, mobType, byPlayer: true });
+    kill('skeleton');
+    system.restore(structuredClone(system.serialize()));
+    system.bind(bus);
+    kill('skeleton');
+    expect(awards).not.toHaveBeenCalled();
+    kill('skeleton');
+    expect(awards).toHaveBeenCalledOnce();
+    for (const id of [
+      'frozen_peaks',
+      'cherry_grove',
+      'desert_pyramid',
+      'warm_coral_ocean',
+      'soul_sand_valley'
+    ])
+      bus.emit('biome:entered', { biome: { ...w.getBiomeAt(0, 0), id } });
+    bus.emit('dimension:changed', { from: 'overworld', to: 'nether' });
+    bus.emit('boat:toggled', { inBoat: true });
+    bus.emit('potion:drank', { itemId: 'water_breathing_potion' });
+    bus.emit('trident:riptide', pt);
+    for (const type of ['guardian', 'zombie', 'magma_cube', 'magma_cube', 'magma_cube', 'enderman', 'ghast'])
+      kill(type);
+    bus.emit('ghast:deflected', pt);
+    bus.emit('dragon:defeated', pt);
+    bus.emit('block:placed', { ...pt, blockId: B.RED_BRICK, meta: 0 });
+    bus.emit('builder:stamped', { blueprint: 'lighthouse', blocks: 100 });
+    for (let i = 0; i < 5; i++) bus.emit('device:activated', pt);
+    bus.emit('item:smelted', { itemId: 'glass', count: 5 });
+    for (const itemId of ['night_vision_potion', 'trident'])
+      bus.emit('item:crafted', { itemId, recipeId: itemId, count: 1 });
+    for (let i = 0; i < 3; i++) bus.emit('ring:passed', { rocket: true });
+    const save = structuredClone(system.serialize());
+    system.restore(save);
+    kill('zombie');
+    expect(system.getSummary()).toMatchObject({ unlocked: 28, total: 28, percent: 100 });
+    expect(ranks.size).toBe(6);
+    expect(awards).toHaveBeenCalledTimes(28);
+    const rewards = { bronze: 20, silver: 40, gold: 75, legendary: 150 };
+    expect(p.xp).toBe(ACHIEVEMENTS.reduce((sum, a) => sum + rewards[a.tier], 0));
+    expect(p.level).toBe(Math.floor(p.xp / 100));
+    system.dispose();
+  });
+  it('preserves launcher badges, counters and extension fields on repeated achievement events', () => {
+    const { bus } = make(),
+      storage = fakeStorage(),
+      bridge = new ProfileBridge(bus, storage);
+    storage.setItem(
+      PROFILE_KEY,
+      JSON.stringify({ badges: { legacy: true }, stats: { flightMeters: 9 }, other: 17 })
+    );
+    for (let i = 0; i < 2; i++)
+      bus.emit('achievement:unlocked', { id: 'diver', title: '잠수', tier: 'silver', xp: 40 });
+    expect(JSON.parse(storage.getItem(PROFILE_KEY)!)).toMatchObject({
+      badges: { legacy: true, achievement_diver: true },
+      stats: { flightMeters: 9 },
+      other: 17
+    });
+    bridge.dispose();
+  });
+  it('switches between four distinct loadouts without stale slots or equipment', () => {
+    const { inv, bus } = make();
+    inv.applyPresetLoadout('ocean', bus);
+    expect(inv.equipment.helmet).toBe('turtle_helmet');
+    expect(inv.countItem('trident')).toBe(1);
+    expect(inv.countItem('oak_boat')).toBe(1);
+    inv.selectSlot(5);
+    inv.applyPresetLoadout('builder', bus);
+    expect(inv.getSelectedStack()?.itemId).toBe('builder_wand');
+    expect(inv.countItem('oak_boat')).toBe(0);
+    inv.applyPresetLoadout('boss_rush', bus);
+    expect(inv.countItem('end_crystal_item')).toBe(4);
+    expect(inv.countItem('builder_wand')).toBe(0);
+    expect(inv.getTotalArmorDefense()).toBe(20);
+    inv.applyPresetLoadout('survival', bus);
+    expect(inv.countItem('end_crystal_item')).toBe(0);
+    expect(inv.equipment.helmet).toBe('golden_helmet');
+  });
+  it('registers all fourteen new recipes and consumes each potion exactly once', () => {
+    const { inv, p, bus, w, game } = make(),
+      drank = vi.fn();
+    bus.on('potion:drank', drank);
+    const effects = {
+      water_breathing_potion: 'waterBreathingTimer',
+      fire_resistance_potion: 'fireResistanceTimer',
+      night_vision_potion: 'nightVisionTimer',
+      swiftness_potion: 'speedTimer'
+    } as const;
+    expect(RECIPES.map((r) => r.id)).toEqual(
+      expect.arrayContaining([
+        'trident',
+        'oak_boat',
+        'turtle_helmet',
+        'builder_wand',
+        'sponge',
+        'sea_lantern',
+        'prismarine_bricks',
+        'cherry_planks',
+        'spruce_planks',
+        'sandstone',
+        ...Object.keys(effects)
+      ])
+    );
+    for (const [id, timer] of Object.entries(effects)) {
+      inv.addItem(id);
+      expect(game.interactBlock(w, p, inv, 1, 80, 1)).toBe(true);
+      expect(p[timer]).toBeGreaterThan(0);
+      expect(inv.countItem(id)).toBe(0);
+      expect(inv.drinkPotion(p, bus)).toBe(false);
+    }
+    expect(drank).toHaveBeenCalledTimes(4);
+  });
+  it('uses the dynamic sponge id for placement and repeat absorption in a radius-three sphere', () => {
+    const { blocks, items, w, p, inv, bus } = make();
+    const { id: unused, ...base } = blocks.get(B.WOOL_WHITE);
+    const sponge = blocks.registerCustomBlock({ ...base, key: 'sponge', name: '스펀지' });
+    items.registerBlock(blocks.get(sponge));
+    const particles = { spawnWaterSplash: vi.fn() },
+      sound = vi.fn();
+    const game = new FarmingAndInteractSystem(bus, { items, blocks, particles });
+    bus.on('sound:play', sound);
+    inv.addItem('sponge');
+    for (const x of [15, 16, 18, 19]) w.setBlock(x, 80, 5, B.WATER);
+    w.setBlock(18, 81, 5, B.WATER);
+    w.setBlock(14, 80, 5, B.LAVA);
+    expect(game.placeBlock(w, p, inv, 15, 80, 5)).toBe(true);
+    expect(w.getBlock(15, 80, 5)).toBe(sponge);
+    expect(w.getBlock(18, 80, 5)).toBe(B.AIR);
+    expect(w.getBlock(19, 80, 5)).toBe(B.WATER);
+    expect(w.getBlock(18, 81, 5)).toBe(B.WATER);
+    expect(w.getBlock(14, 80, 5)).toBe(B.LAVA);
+    w.setBlock(15, 83, 5, B.WATER);
+    expect(game.interactBlock(w, p, inv, 15, 80, 5)).toBe(true);
+    expect(w.getBlock(15, 83, 5)).toBe(B.AIR);
+    expect(sound).toHaveBeenCalledWith({ kind: 'splash' });
+    expect(particles.spawnWaterSplash).toHaveBeenCalledTimes(2);
+  });
 });

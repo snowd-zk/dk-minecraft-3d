@@ -3,6 +3,7 @@ import {
   CHUNK_HEIGHT as H,
   CHUNK_SIZE as S,
   CORE_BLOCKS as B,
+  DIFFICULTY_RANK as rank,
   SEA_LEVEL,
   NETHER_LAVA_LEVEL
 } from '../core/contracts';
@@ -67,6 +68,76 @@ const cache = <T>(map: Map<string, T>, k: string, value: T, max: number) => {
   if (map.size > max) map.delete(map.keys().next().value!);
   return value;
 };
+function placeBiomeTree(
+  ctx: StructureContext,
+  x: number,
+  y: number,
+  z: number,
+  kind: 'spruce' | 'cherry' | 'palm'
+) {
+  const log = ctx.resolveBlockId(kind + '_log') || B.OAK_LOG;
+  const leaves = ctx.resolveBlockId(kind + '_leaves') || B.OAK_LEAVES;
+  const h = (kind === 'spruce' ? 7 : 5) + Math.floor(ctx.rng() * 2);
+  if (y < 0 || y + h + 1 >= H) return;
+  const bend = kind === 'palm' ? (ctx.rng() < 0.5 ? -1 : 1) : 0;
+  const trunk: Vec3[] = [];
+  let cx = x;
+  for (let j = 0; j < h; j++) {
+    trunk.push({ x: cx, y: y + j, z });
+    if (bend && (j === 1 || j === 3)) {
+      cx += bend;
+      trunk.push({ x: cx, y: y + j, z });
+    }
+  }
+  // Check the entire trunk first so an obstruction cannot leave a floating crown.
+  if (trunk.some((p) => ctx.getBlock(p.x, p.y, p.z))) return;
+  for (const p of trunk) ctx.setBlock(p.x, p.y, p.z, log);
+
+  const put = (dx: number, dy: number, dz: number, id = leaves) => {
+    if (!ctx.getBlock(cx + dx, y + h + dy, z + dz)) ctx.setBlock(cx + dx, y + h + dy, z + dz, id);
+  };
+  if (kind === 'palm') {
+    put(0, 0, 0);
+    put(0, 1, 0);
+    for (let dx = -1; dx <= 1; dx++)
+      for (let dz = -1; dz <= 1; dz++) {
+        if (!dx && !dz) continue;
+        const length = dx && dz ? 2 : 3;
+        for (let i = 1; i <= length; i++) put(dx * i, 0, dz * i);
+        put(dx * length, -1, dz * length);
+      }
+    return;
+  }
+  if (kind === 'cherry') {
+    for (const side of [-1, 1]) {
+      put(side, -2, 0, log);
+      put(side * 2, -1, 0, log);
+    }
+    for (let dx = -3; dx <= 3; dx++)
+      for (let dz = -3; dz <= 3; dz++) {
+        const d = dx * dx + dz * dz;
+        if (d > 13) continue;
+        put(dx, -1, dz);
+        put(dx, 0, dz);
+        if (d <= 6) put(dx, 1, dz);
+        if (d >= 9 && ctx.rng() < 0.35) put(dx, -2, dz);
+      }
+    return;
+  }
+  const snow =
+    ctx.resolveBlockId('snow_layer') || ctx.resolveBlockId('snow') || ctx.resolveBlockId('snow_block');
+  const frosted = ctx.resolveBlockId('snowy_spruce_leaves') || leaves;
+  // Work down from the tip, leaving snow only on exposed branches.
+  for (const [level, radius] of [0, 1, 1, 2, 1, 3].entries())
+    for (let dx = -radius; dx <= radius; dx++)
+      for (let dz = -radius; dz <= radius; dz++) {
+        if (dx * dx + dz * dz > radius * radius + 1 || ctx.getBlock(cx + dx, y + h - level, z + dz)) continue;
+        const exposed = !ctx.getBlock(cx + dx, y + h - level + 1, z + dz);
+        put(dx, -level, dz, exposed ? frosted : leaves);
+        if (snow && exposed) put(dx, 1 - level, dz, snow);
+      }
+}
+
 export class ChunkManager implements WorldAccess {
   dimension: DimensionId;
   seed: number;
@@ -155,6 +226,9 @@ export class ChunkManager implements WorldAccess {
     return this.chunks.get(key(cx, cz));
   }
   getBiomeAt(x: number, z: number) {
+    return this.biomes.localBiomeAt(this.dimension, x, z, this.seed);
+  }
+  private terrainBiomeAt(x: number, z: number) {
     return this.biomes.pickBiomeAt(this.dimension, x, z, this.seed);
   }
   getSpawnRulesAt(x: number, z: number) {
@@ -162,23 +236,25 @@ export class ChunkManager implements WorldAccess {
   }
   private spawn(c: Chunk, adapter: SpawnAdapter) {
     const random = mulberry32(hash2i(c.cx, c.cz, this.seed ^ 0x1a73));
-    const rank = { peaceful: 0, easy: 1, normal: 2 };
     const time = adapter.timeOfDay(),
       difficulty = adapter.difficulty();
     for (let attempt = 0; attempt < 6; attempt++) {
       const x = c.cx * S + Math.floor(random() * S),
         z = c.cz * S + Math.floor(random() * S);
       const ground = this.getSurfaceY(x, z);
+      const feet = this.getBlock(x, ground + 1, z);
+      const water = feet === B.WATER;
       if (
         ground < 0 ||
         ground >= H - 2 ||
-        this.getBlock(x, ground + 1, z) !== 0 ||
+        (feet !== B.AIR && !water) ||
         this.blocks.get(this.getBlock(x, ground, z)).contactDamage
       )
         continue;
       const point = { x: x + 0.5, y: ground + 1, z: z + 0.5 };
       const rules = this.getSpawnRulesAt(x, z).filter(
         (r) =>
+          !!r.aquatic === water &&
           r.weight > 0 &&
           (!r.timeOfDay || r.timeOfDay === 'any' || r.timeOfDay === time) &&
           rank[difficulty] >= rank[r.minDifficulty ?? 'peaceful'] &&
@@ -194,6 +270,19 @@ export class ChunkManager implements WorldAccess {
       if (available < rule.minPack) continue;
       const count =
         rule.minPack + Math.floor(random() * (Math.min(available, rule.maxPack) - rule.minPack + 1));
+      // The spawn adapter lays packs out in pairs. Check every swimmer,
+      // including the second block of headroom and chunk boundaries.
+      if (water) {
+        let fits = true;
+        for (let i = 0; i < count; i++) {
+          const px = x + (i % 2), pz = z + Math.floor(i / 2);
+          if (this.getBlock(px, ground + 1, pz) !== B.WATER || this.getBlock(px, ground + 2, pz) !== B.WATER) {
+            fits = false;
+            break;
+          }
+        }
+        if (!fits) continue;
+      }
       if (isNightMonster(rule.mobType)) {
         for (let i = 0; i < count; i++) {
           const p = { ...point, x: point.x + (i % 2), z: point.z + Math.floor(i / 2) };
@@ -231,7 +320,7 @@ export class ChunkManager implements WorldAccess {
       biomes = new Set<BiomeDefinition>();
     const def = this.dimensions.get(this.dimension);
     const lattice = Array.from({ length: 4 }, (_, i) =>
-      this.getBiomeAt(cx * S + (i % 2) * S, cz * S + Math.floor(i / 2) * S)
+      this.terrainBiomeAt(cx * S + (i % 2) * S, cz * S + Math.floor(i / 2) * S)
     );
     const id = (s: BlockKey) => this.blocks.resolveId(s);
     const smooth = (n: number) => n * n * (3 - 2 * n);
@@ -239,7 +328,7 @@ export class ChunkManager implements WorldAccess {
       for (let x = 0; x < S; x++) {
         const wx = cx * S + x,
           wz = cz * S + z,
-          b = this.getBiomeAt(wx, wz),
+          b = this.terrainBiomeAt(wx, wz),
           s = b.surface;
         biomes.add(b);
         let h = this.height(b, wx, wz);
@@ -301,7 +390,7 @@ export class ChunkManager implements WorldAccess {
           let x = Math.floor(rng() * S),
             z = Math.floor(rng() * S),
             y = rule.minY + Math.floor(rng() * (rule.maxY - rule.minY + 1));
-          if (this.getBiomeAt(cx * S + x, cz * S + z) !== b) continue;
+          if (this.terrainBiomeAt(cx * S + x, cz * S + z) !== b) continue;
           for (let t = 0; t < rule.veinSize; t++) {
             if (y >= 0 && y < H && blocks[local(x, y, z)] === replace) blocks[local(x, y, z)] = ore;
             const step = Math.floor(rng() * 6);
@@ -351,6 +440,8 @@ export class ChunkManager implements WorldAccess {
             for (let y = Math.min(b, e); y <= Math.max(b, e); y++) set(x, y, z, v, m);
       },
       placeTree: (x, y, z, kind) => {
+        if (kind === 'spruce' || kind === 'cherry' || kind === 'palm')
+          return placeBiomeTree(ctx, x, y, z, kind);
         const fungus = kind === 'crimson_fungus' || kind === 'ember_cap',
           birch = kind === 'birch';
         const trunk = fungus ? B.CRIMSON_STEM : birch ? B.BIRCH_LOG : B.OAK_LOG;
@@ -373,7 +464,7 @@ export class ChunkManager implements WorldAccess {
       }
     };
     // A chunk has one structure owner, even when climate boundaries cross it.
-    this.getBiomeAt(cx * S + S / 2, cz * S + S / 2).populateChunk?.(ctx);
+    this.terrainBiomeAt(cx * S + S / 2, cz * S + S / 2).populateChunk?.(ctx);
     return cache(this.decorations, k, result, limit);
   }
   private markNeighbors(cx: number, cz: number) {
@@ -474,7 +565,7 @@ export class ChunkManager implements WorldAccess {
     if (!c) return this.raw(sector(x), sector(z)).heights[column(x, z)];
     const def = this.dimensions.get(this.dimension);
     const roof =
-      this.getBiomeAt(x, z).surface.ceilingHeight ??
+      this.terrainBiomeAt(x, z).surface.ceilingHeight ??
       (def?.hasCeiling || this.dimension === 'nether' ? (def?.ceilingY ?? 112) : undefined);
     const ceiling =
       roof === undefined

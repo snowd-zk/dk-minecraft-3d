@@ -1,6 +1,21 @@
-import type { GameApp, GameContent, StartOptions } from '../game/gameApp';
-import type { Difficulty, GameMode, WorldSaveSnapshot } from '../core/contracts';
-import { modes, difficulties, escapeText as esc, options, slot, paint } from './common';
+import { presetDefaults, type GameApp, type GameContent, type StartOptions } from '../game/gameApp';
+import type { Difficulty, GameMode, PlayPreset, WeatherKind, WorldSaveSnapshot } from '../core/contracts';
+import { ACHIEVEMENTS } from '../systems/achievementSystem';
+import { BLUEPRINTS, type BlueprintId, type BrushMode } from '../systems/builderSystem';
+import { playPresets, modes, difficulties, escapeText as esc, options, slot, paint } from './common';
+
+export const brushLabels: Record<BrushMode, string> = {
+  single: '1×1',
+  floor_3x3: '3×3 바닥',
+  wall_3x3: '3×3 벽'
+};
+export const blueprintLabels: Record<BlueprintId, string> = {
+  cabin: '오두막',
+  lighthouse: '등대',
+  tower: '망루',
+  bridge: '다리'
+};
+export const weatherIcons: Record<WeatherKind, string> = { clear: '☀️', rain: '🌧️', snow: '❄️', storm: '⛈️' };
 
 const glyphs: Record<string, string> = {
   D: '1e11111111111e',
@@ -42,20 +57,27 @@ export function showTitle(
 ) {
   root.hidden = false;
   const dims = c.dimensions.listAll();
-  root.innerHTML = `<section class="launch"><div class="kicker"><i></i> DK ADVENTURES　/　통합 완전판</div>
+  root.innerHTML = `<section class="launch"><div class="kicker"><i></i> DK ADVENTURES　/　통합 완전판 v2.0</div>
  <h1>${logo()}</h1>
  <div class="panel">
  ${worlds.length ? `<button class="primary resume">이어하기　▶　${esc(worlds[0].name)}</button>` : ''}
  <div class="tabs"><button data-tab="new" class="active">새 월드</button><button data-tab="saved">저장한 월드 · ${worlds.length}</button></div>
- <form><h3>출발 지점</h3><div class="destinations">${dims
+ <form><div><h3>플레이 모드</h3><div class="presets">${playPresets
+   .map(
+     (p, i) =>
+       `<button type="button" data-preset="${p.id}" class="${i ? '' : 'active'}" aria-pressed="${!i}"><b><i>${p.icon}</i>${p.name}</b><small>${p.detail}</small></button>`
+   )
+   .join('')}</div>
+ <h3>출발 지점</h3><div class="destinations">${dims
    .map((d, i) => {
      const b = c.biomes.get(d.defaultBiomeId)!;
-     return `<button type="button" data-dim="${esc(d.id)}" class="${i ? '' : 'active'}" style="--land:${b.previewColor};--sky:${b.atmosphere.skyColor}"><span></span>${esc(d.name)}<small>${d.id === 'end' ? '드래곤 전투' : esc(b.name)}</small></button>`;
+     return `<button type="button" data-dim="${esc(d.id)}" class="${i ? '' : 'active'}" style="--land:${b.previewColor};--sky:${b.atmosphere.skyColor}"><span></span>${esc(d.name)}<small></small></button>`;
    })
    .join('')}</div>
- <div class="pair"><label>게임 모드<select id="mode">${options(modes, 'survival')}</select></label><label>난이도<select id="difficulty">${options(difficulties, 'easy')}</select></label></div>
+ </div><div><div class="pair"><label>게임 모드<select id="mode">${options(modes, 'survival')}</select></label><label>난이도<select id="difficulty">${options(difficulties, 'easy')}</select></label></div>
+ <label class="check"><input type="checkbox" id="keep" checked>사망 시 아이템 보존</label>
  <div class="pair"><label>월드 이름<input id="name" maxlength="28" placeholder="DK의 모험 ${worlds.length + 1}"></label><label>시드<input id="seed" type="number" min="-2147483648" max="2147483647" placeholder="무작위"></label></div>
- <button class="primary">모험 시작　▶</button></form>
+ <button class="primary">모험 시작　▶</button></div></form>
  <div class="saves" hidden>
  ${
    worlds.length
@@ -66,9 +88,41 @@ export function showTitle(
      : ''
  }
  ${worlds.map((s, i) => `<div class="save"><label><input type="checkbox" data-check="${i}" aria-label="${esc(s.name)} 선택"></label><button data-load="${i}">${esc(s.name)}<small>${esc(c.dimensions.get(s.player.dimension)?.name ?? '')} · ${s.dayNumber}일째 · 시드 ${s.seed} · ${new Date(s.updatedAt).toLocaleString('ko-KR')}</small></button><button data-del="${i}">삭제</button></div>`).join('') || '<p>저장한 월드가 없다.</p>'}</div></div>
- <div class="footnote">${dims.length}개 차원　·　${c.biomes.listAll().length}개 바이옴　·　15초마다 자동 저장</div></section>`;
+ <div class="footnote">${dims.length}개 차원　·　${c.biomes.listAll().length}개 바이옴　·　${ACHIEVEMENTS.length}종 성취도　·　15초마다 자동 저장</div></section>`;
   let dimension = dims[0].id;
+  let preset: PlayPreset = 'survival';
   const form = root.querySelector('form')!;
+  const field = (id: string) => root.querySelector<HTMLInputElement>('#' + id)!;
+  // Keep the selectable destinations in sync with the preset spawn rules.
+  const landing = (dim: string) => {
+    const id = presetDefaults[preset].biomeId;
+    return id && c.biomes.get(id)?.dimension === dim ? id : undefined;
+  };
+  const sync = () => {
+    for (const t of root.querySelectorAll<HTMLElement>('[data-preset]')) {
+      t.classList.toggle('active', t.dataset.preset === preset);
+      t.setAttribute('aria-pressed', String(t.dataset.preset === preset));
+    }
+    field('mode').disabled = preset === 'builder' || preset === 'ocean';
+    field('difficulty').disabled = preset === 'builder';
+    for (const t of root.querySelectorAll<HTMLButtonElement>('[data-dim]')) {
+      const d = c.dimensions.get(t.dataset.dim!)!;
+      t.disabled = (preset === 'ocean' && d.id !== 'overworld') ||
+        (preset === 'boss_rush' && d.id !== 'end' && d.id !== 'nether');
+      t.classList.toggle('active', d.id === dimension);
+      t.querySelector('small')!.textContent =
+        d.id === 'end' ? '드래곤 전투' : c.biomes.get(landing(d.id) ?? d.defaultBiomeId)!.name;
+    }
+  };
+  const choose = (id: PlayPreset) => {
+    preset = id;
+    const defaults = presetDefaults[id];
+    if (c.dimensions.has(defaults.dimension)) dimension = defaults.dimension;
+    field('mode').value = defaults.mode;
+    field('difficulty').value = defaults.difficulty;
+    sync();
+  };
+  sync();
   const checks = [...root.querySelectorAll<HTMLInputElement>('[data-check]')];
   const selected = () => checks.filter((c) => c.checked).map((c) => worlds[Number(c.dataset.check)]);
   const all = root.querySelector<HTMLInputElement>('#select-all');
@@ -82,7 +136,7 @@ export function showTitle(
     remove.disabled = n === 0;
     remove.textContent = '선택 삭제 (' + n + ')';
   };
-  const value = (k: string) => root.querySelector<HTMLInputElement>('#' + k)!.value;
+  const value = (k: string) => field(k).value;
   const play = (save?: WorldSaveSnapshot) =>
     start(
       {
@@ -90,7 +144,10 @@ export function showTitle(
         seed: value('seed') === '' ? Math.floor(Math.random() * 2147483647) : Number(value('seed')),
         dimension,
         mode: value('mode') as GameMode,
-        difficulty: value('difficulty') as Difficulty
+        difficulty: value('difficulty') as Difficulty,
+        preset,
+        biomeId: landing(dimension),
+        keepInventory: field('keep').checked
       },
       save
     );
@@ -111,9 +168,10 @@ export function showTitle(
     if (!b) return;
     const { tab, dim, load, del: index } = b.dataset;
     if (tab) selectTab(tab);
+    if (b.dataset.preset) choose(b.dataset.preset as PlayPreset);
     if (dim) {
       dimension = dim;
-      root.querySelectorAll('[data-dim]').forEach((t) => t.classList.toggle('active', t === b));
+      sync();
     }
     if (load !== undefined || b.classList.contains('resume')) play(worlds[Number(load ?? 0)]);
     if (index !== undefined || b.dataset.batch) {
@@ -135,24 +193,31 @@ export function showTitle(
   if (savedTab) selectTab('saved');
 }
 const symbols = [
-  ['#ff5857', 'M1 2h3v1h2V2h3v1h1v3H9v1H8v1H7v1H6v1H4V9H3V8H2V7H1V6H0V3h1Z'],
-  ['#cfdef4', 'M2 1h1v2h4V1h1v1h2v4H8v4H2V6H0V2h2Z'],
-  ['#ffa662', 'M4 1h5v1h1v4H9v1H6v1H4v1H3v1H0V7h2V5h1V3h1Z']
+  ['#ff5857', 'M1 2h3v1h2V2h3v1h1v3H9v1H8v1H7v1H6v1H4V9H3V8H2V7H1V6H0V3h1Z', 'M1 3h2v1H1z'],
+  ['#cfdef4', 'M2 1h1v2h4V1h1v1h2v4H8v4H2V6H0V2h2Z', 'M2 4h2v1H2z'],
+  ['#ffa662', 'M4 1h5v1h1v4H9v1H6v1H4v1H3v1H0V7h2V5h1V3h1Z', 'M5 2h2v1H5z'],
+  ['#59c6ff', 'M3 0h4v1h2v2h1v4H9v2H7v1H3V9H1V7H0V3h1V1h2Z', 'M3 2h2v1H3zM2 3h1v2H2z']
 ];
 function meter(n: number, k: number) {
-  const [color, path] = symbols[k];
+  const [color, path, shine] = symbols[k];
   return Array.from(
     { length: 10 },
     (_, i) =>
-      `<svg viewBox="-1 -1 12 12" shape-rendering="crispEdges"><path d="${path}" fill="#352e34" stroke="#100f14" stroke-width="1.6"/><svg width="${Math.max(0, Math.min(10, (n - 2 * i) * 5))}" height="11"><path d="${path}" fill="${color}"/><path fill="#fff" opacity=".8" d="${k === 0 ? 'M1 3h2v1H1z' : k === 1 ? 'M2 4h2v1H2z' : 'M5 2h2v1H5z'}"/></svg></svg>`
+      `<svg viewBox="-1 -1 12 12" shape-rendering="crispEdges"><path d="${path}" fill="#352e34" stroke="#100f14" stroke-width="1.6"/><svg width="${Math.max(0, Math.min(10, (n - 2 * i) * 5))}" height="11"><path d="${path}" fill="${color}"/><path fill="#fff" opacity=".8" d="${shine}"/></svg></svg>`
   ).join('');
 }
+export type NoticeTone = 'info' | 'success' | 'badge' | 'epic';
 export class Hud {
   debug = false;
   private stats = '';
   private hot = '';
-  private mapTime = 0;
+  private air = '';
+  private buffs = '';
+  private tools = '';
+  private mapTime = -Infinity;
   private mineBar: HTMLElement;
+  private awards: string[] = [];
+  private awardShown = false;
   private read = (id: string) => document.getElementById(id)!;
   constructor(readonly root: HTMLElement) {
     root.innerHTML = `<nav id="quick">${[
@@ -167,12 +232,19 @@ export class Hud {
       .join('')}</nav>
    <div id="quest-row"><button id="quest-pill" data-key="G"></button>
    <button id="quest-fold" aria-controls="quest-pill" aria-expanded="true" aria-label="미션 접기">−</button>
-   <span id="regen-badge" hidden></span></div>
+   <div id="buffs" hidden></div></div>
    <div id="boss" hidden></div><aside id="map"><canvas id="radar" width="128" height="128"></canvas><div id="location"></div></aside>
    <pre id="debug" hidden></pre><div id="cross"></div>
    <div id="mine-bar" role="progressbar" aria-label="채굴" hidden><i></i></div>
    <div id="hint" hidden></div><div id="flight" hidden></div>
-   <section id="belt"><div id="held"></div><div id="stats"></div><div id="hot"></div></section>
+   <section id="belt"><div id="belt-top"><div id="builder-bar" role="toolbar" aria-label="건축 도구" hidden>
+   <div class="tool-row"><span class="cap">브러시<kbd>R</kbd></span>${Object.entries(brushLabels)
+     .map(([id, label]) => `<button data-brush="${id}">${label}</button>`)
+     .join('')}<button data-build="undo">되돌리기<kbd>Z</kbd></button></div>
+   <div class="tool-row"><span class="cap">설계도<kbd>T</kbd></span>${BLUEPRINTS.map(
+     (b) => `<button data-blueprint="${b.id}" title="${b.name} · ${b.size}">${blueprintLabels[b.id]}</button>`
+   ).join('')}<button data-build="stamp"><span>설계도 </span>설치</button></div></div>
+   <div id="held"></div><div id="oxygen" hidden></div></div><div id="stats"></div><div id="hot"></div></section>
    <div id="pad"><div id="stick"><i></i></div><div id="thumbs">
    <button data-touch="attack">공격<small>채굴</small></button><button data-touch="use">사용<small>설치</small></button>
    <button data-touch="jump">점프<small>활공</small></button><button data-touch="rocket">로켓<small>길게 시점</small></button></div></div>`;
@@ -196,14 +268,43 @@ export class Hud {
     button.setAttribute('aria-expanded', String(!pill.hidden));
     button.setAttribute('aria-label', pill.hidden ? '미션 펼치기' : '미션 접기');
   }
-  notify(text: string, badge = false, success = false) {
+  notify(text: string, tone: NoticeTone = 'info') {
+    if (tone === 'badge' || tone === 'epic') {
+      // Awards arrive in bursts. Show one at a time.
+      this.awards.push((tone === 'badge' ? '🏆  트로피 획득 · ' : '') + text);
+      if (!this.awardShown) this.showAward();
+      return;
+    }
+    const box = this.post(tone === 'success' ? 'quest-award' : 'toast', text);
+    setTimeout(() => box.remove(), 2400);
+  }
+  private post(kind: string, text: string) {
     const box = document.createElement('div');
-    box.className = badge ? 'award' : success ? 'quest-award' : 'toast';
-    box.textContent = (badge ? '🏆  트로피 획득 · ' : '') + text;
+    box.className = kind;
+    box.textContent = text;
     const el = this.read('messages');
-    el.querySelector('.' + box.className)?.remove();
+    el.querySelector('.' + kind)?.remove();
     el.append(box);
-    setTimeout(() => box.remove(), badge ? 4200 : 2400);
+    return box;
+  }
+  private showAward() {
+    const awards = this.awards,
+      text = awards.shift();
+    this.awardShown = text !== undefined;
+    if (text === undefined) return;
+    const box = this.post('award', text);
+    setTimeout(
+      () => {
+        box.remove();
+        if (awards === this.awards) this.showAward();
+      },
+      awards.length ? 2200 : 4200
+    );
+  }
+  clearNotices() {
+    this.awards = [];
+    this.awardShown = false;
+    this.read('messages').replaceChildren();
   }
   updateAim(g: GameApp, touch: boolean, aim = g.aim()) {
     const { mob } = aim;
@@ -233,12 +334,58 @@ export class Hud {
     const label = current
       ? '★ ' + (completed + 1) + ' · ' + current.title + ' ' + count + '/' + current.goal
       : '★ 모든 미션 완료 · ' + total + '/' + total;
-    if (pill.textContent !== label) pill.textContent = label;
-    const buff = this.read('regen-badge');
-    buff.hidden = !g.regenTimer;
-    const seconds = Math.ceil(g.regenTimer - 1e-8);
-    const badge = '황금 보호막·재생 ' + seconds + '초';
-    if (!buff.hidden && buff.textContent !== badge) buff.textContent = badge;
+    if (pill.title !== label) {
+      pill.title = label;
+      const title = document.createElement('span');
+      title.textContent = current ? '★ ' + (completed + 1) + ' · ' + current.title : '★ 모든 미션 완료';
+      pill.replaceChildren(title, ' ' + (current ? count + '/' + current.goal : total + '/' + total));
+    }
+    const effects: [mark: string, name: string, time: number][] = [
+      ['🛡️', '황금 보호막', g.regenTimer],
+      ['💧', '수중 호흡', p.waterBreathingTimer ?? 0],
+      ['🔥', '화염 저항', p.fireResistanceTimer ?? 0],
+      ['👁️', '야간 투시', p.nightVisionTimer ?? 0],
+      ['⚡', '신속', p.speedTimer ?? 0]
+    ];
+    const badge = (mark: string, name: string, seconds?: number) => {
+      const label = name + (seconds ? ' ' + seconds + '초' : '');
+      return `<span class="buff" title="${label}" aria-label="${label}"><i>${mark}</i>${seconds ? `<b>${seconds}<small>초</small></b>` : ''}</span>`;
+    };
+    const buffs =
+      effects
+        .filter(([, , time]) => time > 0)
+        .map(([mark, name, time]) => badge(mark, name, Math.ceil(time - 1e-8)))
+        .join('') + (p.inBoat ? badge('⛵', '보트 항해') : '');
+    if (this.buffs !== buffs) {
+      this.buffs = buffs;
+      const box = this.read('buffs');
+      box.hidden = !buffs;
+      box.innerHTML = buffs;
+    }
+    const maxAir = p.maxOxygen ?? 20,
+      oxygen = p.oxygen ?? maxAir;
+    // Ten bubbles, drawn in half steps like the hearts.
+    const air = p.submerged || oxygen < maxAir ? String(Math.ceil((oxygen / maxAir) * 20 - 1e-8)) : '';
+    if (this.air !== air) {
+      this.air = air;
+      const box = this.read('oxygen');
+      box.hidden = !air;
+      box.setAttribute('aria-label', '산소 ' + Number(air) / 2 + '/10');
+      box.innerHTML = air ? meter(Number(air), 3) : '';
+    }
+    const building = g.held === 'builder_wand' || p.playPreset === 'builder';
+    const tools = building ? g.builder.brush + ',' + g.builder.blueprint : '';
+    if (this.tools !== tools) {
+      this.tools = tools;
+      const bar = this.read('builder-bar');
+      bar.hidden = !building;
+      this.root.classList.toggle('building', building);
+      for (const t of bar.querySelectorAll<HTMLElement>('[data-brush],[data-blueprint]')) {
+        const on = t.dataset.brush === g.builder.brush || t.dataset.blueprint === g.builder.blueprint;
+        t.classList.toggle('active', on);
+        t.setAttribute('aria-pressed', String(on));
+      }
+    }
     const bar = this.read('boss');
     bar.hidden = !boss?.visible;
     if (boss?.visible)
@@ -290,9 +437,14 @@ export class Hud {
       w = g.world,
       time = g.farm.time;
     const minutes = Math.floor(((time.dayClock + 0.25) % 1) * 1440);
-    this.read('location').textContent =
-      `${g.content.dimensions.get(p.dimension)?.name} · ${g.biome.name}  ${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
-    const ctx = (this.read('radar') as HTMLCanvasElement).getContext('2d')!;
+    const dim = g.content.dimensions.get(p.dimension);
+    // Sunless dimensions have no weather to report.
+    const weather = dim?.hasDayNightCycle ? weatherIcons[g.effectiveWeather] + ' ' : '';
+    const location = `${dim?.name} · ${g.biome.name}  ${weather}${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+    const el = this.read('location');
+    if (el.textContent !== location) el.textContent = location;
+    const ctx = (this.read('radar') as HTMLCanvasElement).getContext('2d');
+    if (!ctx) return;
     for (let i = -16; i < 16; i++)
       for (let j = -16; j < 16; j++) {
         const x = Math.floor(p.x) + i * 2,

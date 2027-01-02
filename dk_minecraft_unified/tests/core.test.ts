@@ -598,3 +598,367 @@ it('keeps the front camera level and facing the player while turning next to a w
   ctrl.dispose();
   w.dispose();
 });
+
+describe('v2 water and movement', () => {
+  function pool() {
+    const w = make(),
+      p = player(),
+      bus = createEventBus();
+    w.setBlock(5, 46, 6, B.WATER);
+    w.setBlock(5, 47, 6, B.WATER);
+    const ctrl = new PlayerController(p, w, w.blocks, { bus });
+    const advance = (frames: number) => {
+      for (let i = 0; i < frames; i++) ctrl.update(0.05);
+    };
+    return { w, p, bus, ctrl, advance };
+  }
+  it('uses the eyes for oxygen and refills while wading', () => {
+    const { w, p, advance } = pool();
+    expect(p).toMatchObject({ oxygen: 20, maxOxygen: 20 });
+    advance(60);
+    expect(p.submerged).toBe(true);
+    expect(p.oxygen).toBeCloseTo(17);
+    w.setBlock(5, 47, 6, B.AIR);
+    advance(10);
+    expect(p).toMatchObject({ submerged: false, inWater: true, oxygen: 20 });
+  });
+  it('stacks the hard drain multiplier with triple turtle helmet duration', () => {
+    const { p, advance } = pool();
+    p.equipment.helmet = 'turtle_helmet';
+    advance(60);
+    expect(p.oxygen).toBeCloseTo(19);
+    p.difficulty = 'hard';
+    advance(60);
+    expect(p.oxygen).toBeCloseTo(17.65);
+    p.equipment.helmet = null;
+    advance(20);
+    expect(p.oxygen).toBeCloseTo(16.3);
+  });
+  it('counts only unprotected seconds without oxygen and emits each drowning hit once', () => {
+    const { p, advance, bus } = pool();
+    const damage = vi.fn();
+    bus.on('player:damaged', damage);
+    p.oxygen = 0.25;
+    p.waterBreathingTimer = 1;
+    advance(20);
+    expect(p).toMatchObject({ oxygen: 0.25, waterBreathingTimer: 0 });
+    advance(24);
+    expect(p.oxygen).toBe(0);
+    expect(damage).not.toHaveBeenCalled();
+    advance(21);
+    expect(damage).toHaveBeenCalledTimes(2);
+    expect(damage).toHaveBeenCalledWith({ source: 'drowning', amount: 2 });
+    expect(p.hp).toBe(16);
+    p.waterBreathingTimer = 2;
+    advance(40);
+    expect(p.hp).toBe(16);
+  });
+  it('allows breathing in creative and peaceful modes', () => {
+    const { p, advance } = pool();
+    p.difficulty = 'peaceful';
+    advance(30);
+    expect(p.oxygen).toBe(20);
+    p.difficulty = 'hard';
+    p.gameMode = 'creative';
+    advance(30);
+    expect(p.oxygen).toBe(20);
+  });
+  it.each([B.LAVA, B.MAGMA_BLOCK])('blocks heat damage from %i only during fire resistance', (id) => {
+    const w = make(),
+      p = player();
+    w.setBlock(5, id === B.LAVA ? 46 : 45, 6, id);
+    const ctrl = new PlayerController(p, w, w.blocks);
+    p.fireResistanceTimer = 0.5;
+    p.nightVisionTimer = 0.25;
+    for (let i = 0; i < 10; i++) ctrl.update(0.05);
+    expect(p).toMatchObject({ hp: 20, fireResistanceTimer: 0, nightVisionTimer: 0 });
+    ctrl.update(0.05);
+    expect(p.hp).toBeLessThan(20);
+  });
+  it.each(['ice', 'packed_ice'])('retains momentum after releasing movement on %s', (key) => {
+    const w = make(),
+      p = player();
+    const ice = w.blocks.registerCustomBlock({ ...custom, key });
+    w.setBlock(5, 45, 6, ice);
+    const ctrl = new PlayerController(p, w, w.blocks);
+    p.vx = 4;
+    ctrl.update(0.1);
+    expect(p.vx).toBeGreaterThan(3.5);
+    w.setBlock(5, 45, 6, B.STONE);
+    ctrl.update(0.1);
+    expect(p.vx).toBeLessThan(0.5);
+  });
+  it('combines soul sand, boots and swiftness with normalized input', () => {
+    const w = make();
+    const speed = (floor: number, boots: string | null = null, potion = false) => {
+      const p = player();
+      p.equipment.boots = boots;
+      p.speedTimer = potion ? 0.1 : 0;
+      w.setBlock(5, 45, 6, floor);
+      new PlayerController(p, w, w.blocks).update(0.1, { forward: 1, right: 1 });
+      expect(p.speedTimer).toBe(0);
+      return Math.hypot(p.vx, p.vz);
+    };
+    const base = speed(B.STONE);
+    expect(speed(B.SOUL_SAND)).toBeCloseTo(base * 0.62);
+    expect(speed(B.SOUL_SAND, 'netherite_boots')).toBeCloseTo(base * 0.95);
+    expect(speed(B.STONE, null, true)).toBeCloseTo(base * 1.42);
+  });
+  it('floats at the rendered water level, sails at 2.4x and dismounts on sneak', () => {
+    const { p, w, bus, ctrl, advance } = pool();
+    for (let z = 0; z < 6; z++) w.setBlock(5, 47, z, B.WATER);
+    const toggled = vi.fn();
+    bus.on('boat:toggled', toggled);
+    p.inBoat = true;
+    advance(30);
+    expect(p.y).toBeCloseTo(47 + 14 / 16);
+    expect(p.submerged).toBe(false);
+    for (let i = 0; i < 20; i++) ctrl.update(0.05, { forward: 1 });
+    expect(-p.vz).toBeCloseTo(2.7 * 2.4);
+    ctrl.update(0.05, { sneak: true });
+    expect(p.inBoat).toBe(false);
+    expect(toggled).toHaveBeenCalledWith({ inBoat: false });
+    expect(toggled).toHaveBeenCalledOnce();
+  });
+  it('releases the boat on land and on jump', () => {
+    const { p, ctrl } = pool();
+    p.inBoat = true;
+    ctrl.update(0.05, { jump: true });
+    expect(p.inBoat).toBe(false);
+    p.inBoat = true;
+    p.x = 9;
+    ctrl.update(0.05);
+    expect(p.inBoat).toBe(false);
+  });
+});
+
+describe('v2 content and rendering', () => {
+  it('paints 16 distinct pixel icons and the standalone sponge without missing tiles', () => {
+    const registration = vi.spyOn(TextureAtlasBuilder.prototype, 'registerTile');
+    const atlas = new TextureAtlasBuilder();
+    const tiles = new Map(registration.mock.calls.map(([tile]) => [tile.key, tile]));
+    registration.mockRestore();
+    const items = new ItemRegistry();
+    const ids = [
+      'trident',
+      'builder_wand',
+      'oak_boat',
+      'turtle_helmet',
+      'water_breathing_potion',
+      'fire_resistance_potion',
+      'night_vision_potion',
+      'swiftness_potion',
+      'prismarine_shard',
+      'heart_of_the_sea',
+      'kelp',
+      'ink_sac',
+      'snowball',
+      'honeycomb',
+      'ghast_tear',
+      'tropical_fish_item',
+      'sponge'
+    ];
+    const drawings = new Set<string>();
+    for (const id of ids) {
+      expect(items.get(id)?.id).toBe(id);
+      expect(atlas.getTileUV(id)).not.toEqual(atlas.getTileUV('missing'));
+      const pixels = new Array<string>(256).fill('');
+      const ctx = {
+        fillStyle: '',
+        fillRect(x: number, y: number, w: number, h: number) {
+          if (x < 0 || y < 0 || x + w > 16 || y + h > 16) throw Error(id + ' outside tile');
+          for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) pixels[j * 16 + i] = this.fillStyle;
+        }
+      };
+      tiles.get(id)!.paint(ctx as unknown as CanvasRenderingContext2D, 16, mulberry32(7));
+      expect(pixels).not.toContain('#fc72cf');
+      expect(pixels.filter(Boolean).length).toBeGreaterThan(20);
+      expect(new Set(pixels).size).toBeGreaterThan(3);
+      drawings.add(pixels.join(','));
+    }
+    expect(drawings.size).toBe(ids.length);
+    expect(items.get('trident')).toMatchObject({ attackDamage: 9, maxStack: 1, toolKind: 'trident' });
+    expect(items.get('builder_wand')?.toolKind).toBe('wand');
+    expect(items.get('turtle_helmet')).toMatchObject({ armorDefense: 2, armorMaterial: 'turtle' });
+    expect(items.get('kelp')?.foodRestore).toBe(2);
+    expect(items.get('tropical_fish_item')?.foodRestore).toBe(3);
+    for (const id of ids.filter((id) => id.endsWith('_potion')))
+      expect(items.get(id)).toMatchObject({ category: 'food', maxStack: 16 });
+    atlas.dispose();
+  });
+  it('reserves hard-only spawn rules for hard worlds', () => {
+    const b = land(),
+      biomes = new BiomeRegistry(),
+      blocks = new BlockRegistry();
+    b.spawns = [{ mobType: 'bird', minDifficulty: 'hard', minPack: 1, maxPack: 1, maxPerArea: 5, weight: 1 }];
+    biomes.register(b, blocks);
+    const spawnPack = vi.fn();
+    let difficulty: PlayerState['difficulty'] = 'normal';
+    const world = new ChunkManager({
+      blocks,
+      biomes,
+      mobs: { spawnPack, difficulty: () => difficulty, timeOfDay: () => 'day', countNearby: () => 0 }
+    });
+    world.ensureChunk(0, 0);
+    expect(spawnPack).not.toHaveBeenCalled();
+    difficulty = 'hard';
+    world.ensureChunk(1, 0);
+    expect(spawnPack).toHaveBeenCalledOnce();
+    world.dispose();
+  });
+  it('resolves sponge for either order of block and item registration', () => {
+    const items = new ItemRegistry(),
+      blocks = new BlockRegistry();
+    expect(items.get('sponge')?.placesBlockKey).toBe('sponge');
+    const id = blocks.registerCustomBlock({ ...custom, key: 'sponge', name: '스펀지' });
+    items.registerBlock(blocks.get(id));
+    for (const registry of [items, new ItemRegistry(blocks)])
+      expect(registry.findByBlockKey('sponge')).toMatchObject({ id: 'sponge', iconTile: 'rose' });
+  });
+  it.each(['spruce', 'cherry', 'palm'] as const)(
+    'places %s across a seam with custom and fallback blocks',
+    (kind) => {
+      const b = land();
+      b.populateChunk = (ctx) => {
+        if (ctx.chunkX || ctx.chunkZ) return;
+        ctx.placeTree(15, 46, 8, kind);
+        ctx.setBlock(4, 48, 4, B.STONE);
+        ctx.placeTree(4, 46, 4, kind);
+      };
+      for (const useCustom of [false, true]) {
+        const log = kind + '_log',
+          leaves = kind + '_leaves';
+        b.customBlocks = useCustom ? [log, leaves, 'snow_layer'].map((key) => ({ ...custom, key })) : [];
+        const w = make(b);
+        const neighbor = w.ensureChunk(1, 0),
+          origin = w.ensureChunk(0, 0);
+        expect(w.getBlock(15, 46, 8)).toBe(useCustom ? w.blocks.resolveId(log) : B.OAK_LOG);
+        expect(w.getBlock(4, 48, 4)).toBe(B.STONE);
+        const canopy = useCustom ? w.blocks.resolveId(leaves) : B.OAK_LEAVES;
+        expect(neighbor.blocks).toContain(canopy);
+        if (kind === 'spruce' && useCustom) expect(origin.blocks).toContain(w.blocks.resolveId('snow_layer'));
+        if (kind === 'palm') expect(w.getBlock(15, 49, 8)).toBe(B.AIR);
+        if (kind === 'cherry') expect(neighbor.blocks.filter((v) => v === canopy).length).toBeGreaterThan(18);
+        w.dispose();
+      }
+    }
+  );
+  it('switches underwater fog instantly and brightens night vision above and below water', () => {
+    const scene = new SceneManager(),
+      p = player(),
+      b = land();
+    const fog = scene.scene.fog as THREE.Fog;
+    scene.update(0.05, b, 0.75, p);
+    const night = scene.ambient.intensity;
+    scene.update(0.05, b, 0.75, p, { submerged: true });
+    expect(fog).toMatchObject({ near: 2, far: 26 });
+    const dim = fog.color.clone();
+    expect(dim.g).toBeGreaterThan(dim.r);
+    expect(dim.b).toBeGreaterThan(dim.r);
+    p.submerged = true;
+    p.nightVisionTimer = 1;
+    scene.update(0.05, b, 0.75, p);
+    expect(fog).toMatchObject({ near: 2, far: 52 });
+    expect(fog.color.g).toBeGreaterThan(dim.g);
+    expect(scene.ambient.intensity).toBeGreaterThan(night * 2);
+    scene.update(0.05, b, 0.75, p, { submerged: false, nightVision: true });
+    expect(fog).toMatchObject({ near: atmosphere.fogNear, far: atmosphere.fogFar });
+    expect(scene.ambient.intensity).toBeGreaterThan(night * 2);
+    scene.dispose();
+  });
+  it('renders rain streaks, a transient storm flash and white snow, then clears precipitation', () => {
+    const scene = new SceneManager(),
+      b = land(),
+      p = player();
+    const mesh = scene.particles.mesh,
+      matrix = new THREE.Matrix4(),
+      color = new THREE.Color();
+    scene.update(0.1, b, 0.25, p);
+    const clear = scene.sun.intensity;
+    scene.update(0.1, b, 0.25, p, { weather: 'rain' });
+    expect(scene.sun.intensity).toBeLessThan(clear);
+    expect(mesh.count).toBeGreaterThan(0);
+    mesh.getMatrixAt(0, matrix);
+    const scale = new THREE.Vector3().setFromMatrixScale(matrix);
+    expect(scale.y).toBeGreaterThan(scale.x * 10);
+    const bolt = vi.spyOn(scene.particles, 'spawnLightningBolt');
+    for (let i = 0; i < 61; i++) scene.update(0.05, b, 0.25, p, { weather: 'storm' });
+    expect(bolt).toHaveBeenCalledOnce();
+    expect(scene.ambient.intensity).toBeGreaterThan(1);
+    for (let i = 0; i < 8; i++) scene.update(0.05, b, 0.25, p, { weather: 'storm' });
+    expect(scene.ambient.intensity).toBeLessThan(1);
+    scene.update(0.1, b, 0.25, p, { weather: 'snow' });
+    expect(mesh.count).toBeGreaterThan(0);
+    mesh.getColorAt(0, color);
+    expect(color.r).toBeCloseTo(color.b);
+    expect(color.r).toBeGreaterThan(0.8);
+    scene.update(0.1, b, 0.25, p);
+    expect(mesh.count).toBe(0);
+    scene.dispose();
+  });
+  it('renders bubbles, splashes, ink and bolts within the particle budget', () => {
+    const scene = new SceneManager(),
+      fx = scene.particles,
+      p = player();
+    fx.update(0.1, p, { ...atmosphere, particleStyle: 'bubbles' });
+    expect(fx.mesh.count).toBeGreaterThan(0);
+    for (const effect of [
+      'spawnWaterSplash',
+      'spawnBubbles',
+      'spawnInkCloud',
+      'spawnLightningBolt'
+    ] as const) {
+      fx.update(6);
+      expect(fx.mesh.count).toBe(0);
+      fx[effect](p);
+      fx.update(0.01);
+      expect(fx.mesh.count).toBeGreaterThan(0);
+      expect(fx.mesh.count).toBeLessThanOrEqual(fx.capacity);
+    }
+    scene.dispose();
+  });
+  it('toggles hull and shell independently of first-person held items', () => {
+    const model = new PlayerModel(),
+      p = player();
+    p.inBoat = true;
+    p.equipment.helmet = 'turtle_helmet';
+    model.update(0.1, p, 'trident');
+    const hull = model.root.getObjectByName('oak_boat')!,
+      shell = model.root.getObjectByName('turtle_helmet')!;
+    expect(hull.visible && shell.visible).toBe(true);
+    p.cameraMode = 'first_person';
+    p.inBoat = false;
+    p.equipment.helmet = null;
+    for (const id of ['builder_wand', 'trident', 'oak_boat', 'water_breathing_potion']) {
+      model.update(0.1, p, id);
+      expect(model.fpRoot.visible).toBe(true);
+      expect(model.root.visible || hull.visible || shell.visible).toBe(false);
+      expect(model.fpRoot.children[0].children.length).toBeGreaterThan(0);
+    }
+    model.dispose();
+  });
+});
+
+it('only rolls aquatic packs in deep water and rejects dry and shallow columns', () => {
+  for (const depth of [0, 1, 5]) {
+    const b = land();
+    b.surface.fluidBlock = 'water';
+    b.surface.fluidLevel = 45 + depth;
+    b.spawns = [{ mobType: 'squid', aquatic: true, weight: 1, minPack: 2, maxPack: 2, maxPerArea: 8 }];
+    const biomes = new BiomeRegistry();
+    biomes.register(b);
+    const spawnPack = vi.fn();
+    const w = new ChunkManager({
+      blocks: new BlockRegistry(), biomes,
+      mobs: { spawnPack, timeOfDay: () => 'day', difficulty: () => 'normal', countNearby: () => 0 }
+    });
+    w.ensureChunk(0, 0);
+    expect(spawnPack).toHaveBeenCalledTimes(depth === 5 ? 1 : 0);
+    if (depth === 5) {
+      const { x, y, z } = spawnPack.mock.calls[0][2];
+      expect(w.getBlock(x, y, z)).toBe(B.WATER);
+      expect(w.getBlock(x + 1, y + 1, z)).toBe(B.WATER);
+    }
+    w.dispose();
+  }
+});

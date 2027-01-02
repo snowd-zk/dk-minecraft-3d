@@ -1,4 +1,5 @@
 import type { GameApp } from '../game/gameApp';
+import { BLUEPRINTS, type BlueprintId, type BrushMode } from '../systems/builderSystem';
 import type { Modal } from './common';
 import type { Hud } from './hud';
 type Host = {
@@ -11,6 +12,8 @@ type Host = {
   open: (m: Modal) => void;
   close: () => void;
 };
+const brushes: BrushMode[] = ['single', 'floor_3x3', 'wall_3x3'];
+const after = <T>(list: readonly T[], current: T) => list[(list.indexOf(current) + 1) % list.length];
 export class Controls {
   private keys = new Set<string>();
   private axis = { x: 0, y: 0 };
@@ -31,6 +34,15 @@ export class Controls {
   ) {
     const active = () => host.playing && !host.paused;
     const game = () => host.game;
+    const builder = () => game().builder;
+    const building = () => game().held === 'builder_wand' || game().player.playPreset === 'builder';
+    const nextBrush = () => (builder().brush = after(brushes, builder().brush));
+    const nextBlueprint = () =>
+      (builder().blueprint = after(
+        BLUEPRINTS.map((b) => b.id),
+        builder().blueprint
+      ));
+    const sneaking = () => this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
     const command = (key: string) => {
       if (!host.playing) return;
       if (key === 'Esc' || key === 'Escape') {
@@ -65,6 +77,15 @@ export class Controls {
           break;
         case 'F':
           game().rocket();
+          break;
+        case 'Z':
+          game().undoBuild();
+          break;
+        case 'R':
+          if (building()) nextBrush();
+          break;
+        case 'T':
+          if (building()) nextBlueprint();
           break;
         case 'Tab':
           this.free = true;
@@ -126,7 +147,8 @@ export class Controls {
       if (!active() || (document.pointerLockElement !== canvas && (e.target !== canvas || this.drag))) return;
       if (e.button === 0) pressMouse();
       // Mouse events also fire when the other button is already held.
-      if (e.button === 2) game().use();
+      // Flight turns Shift into descent, so read the key itself for blueprints.
+      if (e.button === 2) game().use(e.shiftKey || sneaking() || undefined);
     });
     window.addEventListener('mouseup', (e) => {
       if (e.button === 0) this.mouseAttacking = false;
@@ -178,6 +200,21 @@ export class Controls {
       if (b.id === 'quest-fold') host.hud.toggleQuest();
       if (b.dataset.key) command(b.dataset.key);
       if (b.dataset.act) game().inv.selectSlot(+b.dataset.act.slice(4));
+      // The compact bar shows only the current choice. Pressing it moves to the next one.
+      const { brush, blueprint, build } = b.dataset;
+      const compact = [...(b.parentElement?.children ?? [])].some(
+        (el) => el !== b && el.matches('[data-brush],[data-blueprint]') && getComputedStyle(el).display === 'none'
+      );
+      if (brush) {
+        if (compact) nextBrush();
+        else builder().brush = brush as BrushMode;
+      }
+      if (blueprint) {
+        if (compact) nextBlueprint();
+        else builder().blueprint = blueprint as BlueprintId;
+      }
+      if (build === 'stamp') game().stampSelectedBlueprint();
+      if (build === 'undo') game().undoBuild();
       b.blur();
     };
     const stick = hud.querySelector<HTMLElement>('#stick')!;

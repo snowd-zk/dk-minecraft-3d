@@ -282,7 +282,8 @@ export class ProfileBridge {
       const key = aliases[raw] ?? raw;
       if (codex.has(key)) unlock(p.unlocked, key);
     }
-    if (badge && TROPHIES.some((t) => t.key === badge)) unlock(p.badges, badge);
+    if (badge && (badge.startsWith('achievement_') || TROPHIES.some((t) => t.key === badge)))
+      unlock(p.badges, badge);
     if (theme) unlock(p.themesPlayed, theme);
     if (!changed) return;
     const awards = TROPHIES.filter((t) => !p.badges[t.key] && earned[t.key](p.stats, p.unlocked));
@@ -379,6 +380,9 @@ export class ProfileBridge {
           [key]
         )
       ),
+      bus.on('achievement:unlocked', ({ id }) => {
+        if (/^[a-z0-9_]+$/i.test(id)) this.merge({}, [], 'achievement_' + id);
+      }),
       bus.on('badge:unlocked', ({ key }) => this.merge({}, [], key)),
       bus.on('sound:play', ({ kind }) => {
         if (kind === 'redstone') this.merge({ redstoneTriggered: 1 });

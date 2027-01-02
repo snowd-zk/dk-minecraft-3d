@@ -297,7 +297,222 @@ function itemArt(ctx: Context, item: ItemDefinition) {
     r(glow, x + 2, y + 2, 3);
     r(glow, x + 2, y + 3);
   };
-  if (k === 'elytra') {
+  // Each row is a scanline. Dots leave the tile transparent.
+  const sprite = (x: number, y: number, rows: string[], accents: Record<string, string> = {}) => {
+    const palette: Record<string, string> = { '#': edge, c, s: shadow, h: tone(c, 44), w: glow, ...accents };
+    rows.forEach((row, dy) => {
+      for (let dx = 0; dx < row.length; dx++) {
+        const pixel = row[dx];
+        if (pixel !== '.') r(palette[pixel], x + dx, y + dy);
+      }
+    });
+  };
+  if (k === 'trident') {
+    sprite(2, 0, [
+      '.....#.....',
+      '....#w#....',
+      '.#..#h#..#.',
+      '#w#.#c#.#w#',
+      '#h#.#c#.#h#',
+      '#c#.#c#.#c#',
+      '#sc##c##cs#',
+      '.#chhhhhc#.',
+      '..##scs##..',
+      '...#www#...',
+      '....#c#....',
+      '....#c#....',
+      '....#s#....',
+      '....#c#....',
+      '....#h#....',
+      '.....#.....'
+    ]);
+  } else if (k === 'builder_wand') {
+    l(edge, 0, 13, 10, 3, 3);
+    l('#9c5029', 1, 13, 10, 4, 2);
+    l(c, 1, 13, 10, 4);
+    sprite(6, 0, [
+      '....##....',
+      '...#wh#...',
+      '..#hccc#..',
+      '.#hcwttc#.',
+      '#wcttttcs#',
+      '#hctttbcs#',
+      '.#cctbcs#.',
+      '..#sccs#..',
+      '.#hwss#...',
+      '..#cs#....',
+      '...##.....'
+    ], { t: '#33ebdb', b: '#248cb1' });
+    for (const [x, y] of [[3, 3], [12, 12]]) {
+      r(c, x - 1, y, 3);
+      r(c, x, y - 1, 1, 3);
+      r(glow, x, y);
+    }
+  } else if (k === 'oak_boat') {
+    sprite(0, 2, [
+      '...##...........',
+      '...#h#....####..',
+      '....#h####hhhc#.',
+      '....##hccsssssc#',
+      '..##hc#h#sss##h#',
+      '##hhss##h###hhc#',
+      '#hss##hh#h#cccs#',
+      '#hhhcccc#ch#ss#.',
+      '.#cccssss#ch##..',
+      '..#sss####chh#..',
+      '...###....#cc#..',
+      '...........##...'
+    ]);
+  } else if (k === 'turtle_helmet') {
+    sprite(1, 2, [
+      '....######....',
+      '..##hwwhhc##..',
+      '.#chssccssch#.',
+      '.#hshhcccscc#.',
+      '#hcshhcccsccc#',
+      '#cccssssscscs#',
+      '#shhccchhcccs#',
+      '#ccccssssssss#',
+      '#ss########ss#',
+      '#cs#......#cs#',
+      '#ss#......#ss#',
+      '.##........##.'
+    ], { h: '#98de59', w: '#d2fa81' });
+  } else if (k.endsWith('_potion')) {
+    sprite(2, 0, [
+      '....####....',
+      '....#ab#....',
+      '...#abba#...',
+      '...#wwwg#...',
+      '....#wg#....',
+      '....#wg#....',
+      '...#wggg#...',
+      '..#wggggg#..',
+      '.#wghhhhcg#.',
+      '.#whwccccs#.',
+      '#wccwccccss#',
+      '#wcccccccss#',
+      '#gccccchsss#',
+      '.#gcssssss#.',
+      '..#gggggg#..',
+      '...######...'
+    ], { a: '#fbb668', b: '#aa5527', g: '#a2cadd', w: '#edfcff' });
+  } else if (k === 'prismarine_shard') {
+    sprite(2, 1, [
+      '.........##.',
+      '.......##h#.',
+      '.....##whc#.',
+      '...##whhcc#.',
+      '..#hwwhccs#.',
+      '..#chwccss#.',
+      '.#cshhcscc#.',
+      '.#cshccsc#..',
+      '#hcshcss#...',
+      '#hcsccs#....',
+      '#ccscs#.....',
+      '.#css#......',
+      '..#s#.......',
+      '...#........'
+    ], { w: '#bbfff1' });
+  } else if (k === 'heart_of_the_sea') {
+    sprite(1, 1, [
+      '....######....',
+      '..##thhhht##..',
+      '.#twwccccchh#.',
+      '.#wwccssccch#.',
+      '#hwccsttsccct#',
+      '#hcsttwwttsch#',
+      '#hcstwwtttsch#',
+      '#ccssttttsscs#',
+      '#cccssttssccs#',
+      '#scccssssccss#',
+      '.#scccccccss#.',
+      '.#tsssssssst#.',
+      '..##ttsstt##..',
+      '....######....'
+    ], { t: '#47f6df', w: '#e5ffff' });
+  } else if (k === 'kelp') {
+    sprite(2, 1, [
+      '......##....',
+      '.....#hc#...',
+      '.....#hc#...',
+      '.##.#hcs#...',
+      '#hc##cc#..##',
+      '#hcs#cs#.#h#',
+      '.#hccs#.#hc#',
+      '..##cs##hc#.',
+      '....#cscs#..',
+      '...##cs##...',
+      '..#hcsc#....',
+      '.#hcs#cs#...',
+      '.###..#s#...',
+      '.......#....'
+    ]);
+  } else if (k === 'ink_sac') {
+    sprite(2, 1, [
+      '......###...',
+      '....##hcc#..',
+      '...#hhcccs#.',
+      '..#hwccccs#.',
+      '.#hwcccccss#',
+      '.#hccccssss#',
+      '.#ccccsssss#',
+      '..#ccssss##.',
+      '..#ssss##...',
+      '.#hhccs#..#.',
+      '.#css##..#c#',
+      '#c#c#....#s#',
+      '#s##......#.',
+      '.#..........'
+    ], { w: '#c3bbed', s: '#302d50', h: '#777ba7' });
+  } else if (k === 'snowball' || k === 'ghast_tear') {
+    const widths = k === 'snowball' ? [6, 8, 10, 12, 12, 12, 12, 12, 12, 10, 8, 6]
+      : [2, 4, 4, 6, 6, 8, 8, 10, 10, 10, 10, 8, 6, 4];
+    const y = k === 'snowball' ? 2 : 1;
+    widths.forEach((w, i) => {
+      const x = 8 - w / 2;
+      r('#485b7c', x, y + i, w);
+      if (!i || i === widths.length - 1) return;
+      r(k === 'snowball' ? '#98bde2' : '#62b6bb', x + 1, y + i, w - 2);
+      if (i < widths.length - 2) r(c, x + 1, y + i, Math.max(1, w - (i < 5 ? 2 : 4)));
+    });
+    l('#ffffff', 5, 8, 7, 5, 2);
+    r('#ffffff', 8, 10, 2);
+    if (k === 'ghast_tear') {
+      r('#99f4fe', 10, 3, 5);
+      r('#99f4fe', 12, 1, 1, 5);
+      r('#ffffff', 12, 3);
+    }
+  } else if (k === 'honeycomb') {
+    for (const [x, y] of [[1, 1], [8, 1], [4, 7]])
+      sprite(x, y, ['..###..', '.#whh#.', '#hcsch#', '#hcscs#', '#hcccs#', '.#hcs#.', '..###..'],
+        { '#': '#793727', s: '#cb531b' });
+    r(c, 11, 9, 2, 4);
+    r(glow, 11, 11);
+  } else if (k === 'tropical_fish_item') {
+    sprite(0, 2, [
+      '.....####.......',
+      '....#hccs#......',
+      '...########...##',
+      '..#hhwccwcs#.#h#',
+      '.#hccwccwcc##hc#',
+      '#hw#cwccwccswcc#',
+      '#cc#cwsswccswcs#',
+      '.#ccwccswcs##cs#',
+      '..#swccwss#..#s#',
+      '...#######....##',
+      '.....#cs#.......',
+      '......##........'
+    ]);
+  } else if (k === 'sponge') {
+    r(shadow, 1, 1, 14, 14);
+    r(c, 1, 1, 12, 12);
+    r('#fff1a0', 1, 1, 12, 2);
+    for (const [x, y] of [[3, 3], [9, 4], [6, 7], [2, 10], [10, 10]]) {
+      r('#fff1a0', x, y + 1, 2, 2);
+      r('#b68922', x, y, 2, 2);
+    }
+  } else if (k === 'elytra') {
     for (let i = 0; i < 6; i++)
       for (const sign of [-1, 1]) {
         const x = sign < 0 ? 6 - i : 9 + i;

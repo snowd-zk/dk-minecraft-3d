@@ -1,8 +1,14 @@
 import * as THREE from 'three';
-import type { BiomeDefinition, RaycastHit, Vec3 } from '../core/contracts';
+import type { BiomeDefinition, PlayerState, RaycastHit, Vec3, WeatherKind } from '../core/contracts';
 import { mulberry32 } from '../core/noise';
 import { TextureAtlasBuilder } from '../textures/atlasBuilder';
 import { ParticleSystem } from './particleSystem';
+
+export interface SceneOptions {
+  weather?: WeatherKind;
+  submerged?: boolean;
+  nightVision?: boolean;
+}
 
 export class SceneManager {
   readonly scene = new THREE.Scene();
@@ -68,6 +74,10 @@ export class SceneManager {
   );
   private elapsed = 0;
   private initialized = false;
+  private submerged = false;
+  private nightVision = false;
+  private strikeIn = 3;
+  private flash = 0;
   private ownedAtlas: boolean;
   readonly atlas: TextureAtlasBuilder;
   constructor(canvas?: HTMLCanvasElement, atlas?: TextureAtlasBuilder) {
@@ -156,12 +166,49 @@ export class SceneManager {
     }
   }
   // dayClock is a fraction of the day. Sunrise is 0 and noon is 0.25.
-  update(dt: number, biome: BiomeDefinition, dayClock = 0.25, player: Vec3 = this.camera.position) {
+  update(
+    dt: number,
+    biome: BiomeDefinition,
+    dayClock = 0.25,
+    player: Vec3 & Pick<PlayerState, 'submerged' | 'nightVisionTimer'> = this.camera.position,
+    options: SceneOptions = {}
+  ) {
     const a = biome.atmosphere,
       nether = biome.dimension === 'nether',
       end = biome.dimension === 'end',
       cycle = !nether && !end;
-    const t = this.initialized ? 1 - Math.exp(-2.6 * dt) : 1;
+    const submerged = options.submerged ?? player.submerged ?? false;
+    const nightVision = options.nightVision ?? (player.nightVisionTimer ?? 0) > 0;
+    const weather = cycle && !submerged ? (options.weather ?? 'clear') : 'clear';
+    const shade = weather === 'storm' ? 0.32 : weather === 'rain' ? 0.61 : 1;
+    const wasFlashing = this.flash > 0;
+    if (weather === 'storm') {
+      this.flash = Math.max(0, this.flash - dt);
+      this.strikeIn -= dt;
+      if (this.strikeIn <= 0) {
+        this.strikeIn = 4 + Math.random() * 7;
+        this.flash = 0.21;
+        const angle = Math.random() * Math.PI * 2;
+        this.particles.spawnLightningBolt({
+          x: player.x + Math.cos(angle) * 16,
+          y: player.y,
+          z: player.z + Math.sin(angle) * 16
+        });
+      }
+    } else {
+      this.strikeIn = 3;
+      this.flash = 0;
+    }
+    // Fog must follow the eyes immediately at the water line. Keep biome transitions smooth.
+    const snap =
+      !this.initialized ||
+      submerged !== this.submerged ||
+      nightVision !== this.nightVision ||
+      wasFlashing ||
+      this.flash > 0;
+    const t = snap ? 1 : 1 - Math.exp(-2.6 * dt);
+    this.submerged = submerged;
+    this.nightVision = nightVision;
     this.initialized = true;
     this.elapsed += dt;
     const angle = dayClock * 2 * Math.PI,
@@ -169,16 +216,23 @@ export class SceneManager {
       day = cycle ? THREE.MathUtils.smoothstep(s, -0.2, 0.25) : 1;
     const sky = this.sky.material.uniforms,
       night = new THREE.Color('#0b1028');
-    const tint = (c: string) => new THREE.Color(c).lerp(night, 1 - day);
+    const tint = (c: string) => {
+      if (submerged) return new THREE.Color(nightVision ? '#279fa9' : '#064358');
+      const color = new THREE.Color(c).lerp(night, 1 - day).multiplyScalar(shade);
+      if (this.flash > 0) color.lerp(new THREE.Color('#e0f2ff'), this.flash * 3);
+      return color;
+    };
     sky.topColor.value.lerp(tint(a.skyColor), t);
     sky.horizon.value.lerp(tint(a.horizonColor ?? a.fogColor), t);
     this.fog.color.lerp(tint(a.fogColor), t);
-    this.fog.near += (a.fogNear - this.fog.near) * t;
-    this.fog.far += (a.fogFar - this.fog.far) * t;
+    this.fog.near = submerged ? 2 : THREE.MathUtils.lerp(this.fog.near, a.fogNear, t);
+    this.fog.far = submerged ? (nightVision ? 52 : 26) : THREE.MathUtils.lerp(this.fog.far, a.fogFar, t);
     this.ambient.color.lerp(new THREE.Color(a.ambientColor), t);
-    this.ambient.intensity += (a.ambientIntensity * (0.36 + 0.64 * day) - this.ambient.intensity) * t;
+    const daylight = a.ambientIntensity * (0.36 + 0.64 * day) * shade;
+    const ambient = nightVision ? Math.max(2.2, daylight * 1.6) : daylight * (submerged ? 0.68 : 1);
+    this.ambient.intensity += (ambient + this.flash * 10 - this.ambient.intensity) * t;
     this.sun.color.lerp(new THREE.Color(a.sunColor), t);
-    this.sun.intensity += (a.sunIntensity * day - this.sun.intensity) * t;
+    this.sun.intensity += (a.sunIntensity * day * shade - this.sun.intensity) * t;
     this.moon.intensity += ((cycle ? (1 - day) * 0.53 : 0) - this.moon.intensity) * t;
     const axis = cycle
       ? new THREE.Vector3(Math.cos(angle), s, 0.27).normalize()
@@ -192,13 +246,19 @@ export class SceneManager {
     this.stars.position.copy(this.camera.position);
     this.solar.position.copy(this.camera.position).addScaledVector(axis, 235);
     this.lunar.position.copy(this.camera.position).addScaledVector(axis, -235);
-    this.solar.visible = cycle && s > -0.03;
-    this.lunar.visible = cycle && s < 0.03;
-    this.stars.material.opacity = end ? 0.8 : nether ? 0 : 1 - day;
-    this.clouds.visible = cycle;
+    const showSky = cycle && !submerged && shade === 1;
+    this.solar.visible = showSky && s > -0.03;
+    this.lunar.visible = showSky && s < 0.03;
+    this.stars.material.opacity = submerged ? 0 : end ? 0.8 : showSky ? 1 - day : 0;
+    this.clouds.visible = cycle && !submerged;
     this.clouds.material.color.copy(tint('#ffffff'));
     this.clouds.position.set(center.x + Math.sin(this.elapsed * 0.012) * 18, 108, center.z);
-    this.particles.update(dt, player, a);
+    this.particles.update(
+      dt,
+      player,
+      submerged ? { ...a, particleStyle: 'bubbles', particleColor: undefined } : a,
+      weather
+    );
   }
   render() {
     const r = this.renderer;

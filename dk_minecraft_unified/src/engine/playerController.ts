@@ -56,13 +56,17 @@ export class PlayerController {
   private cameraMode?: CameraMode;
   private cameraOffset = new THREE.Vector3();
   private jumpAge = 1;
+  private drowningTime = 0;
   private detach?: () => void;
   constructor(
     readonly state: PlayerState,
     readonly world: WorldAccess & { readonly voidRescueY?: number },
     readonly blocks: BlockRegistry,
     private hooks: Hooks = {}
-  ) {}
+  ) {
+    state.maxOxygen ??= 20;
+    state.oxygen ??= state.maxOxygen;
+  }
   attach(target: Window = window) {
     this.detach?.();
     const down = (e: KeyboardEvent) => {
@@ -242,22 +246,63 @@ export class PlayerController {
     p.vx = (p.vx * (1 - turn) - Math.sin(p.yaw) * (h * turn + 22 * dive * dt)) * bleed;
     p.vz = (p.vz * (1 - turn) - Math.cos(p.yaw) * (h * turn + 22 * dive * dt)) * bleed;
   }
+  private breathe(dt: number) {
+    const p = this.state;
+    const eye = this.getEyePosition();
+    p.submerged = this.world.getBlock(Math.floor(eye.x), Math.floor(eye.y), Math.floor(eye.z)) === B.WATER;
+    const max = p.maxOxygen ?? 20;
+    const oxygen = clamp(p.oxygen ?? max, 0, max);
+    if (!p.submerged || p.gameMode !== 'survival' || p.difficulty === 'peaceful') {
+      p.oxygen = Math.min(max, oxygen + dt * 8);
+      this.drowningTime = 0;
+      return;
+    }
+    const protection = Math.max(0, p.waterBreathingTimer ?? 0);
+    if (protection > 0) this.drowningTime = 0;
+    if (protection > 0 && protection >= dt - 1e-8) return;
+    const elapsed = dt - protection;
+    const rate = (p.difficulty === 'hard' ? 1.35 : 1) / (p.equipment.helmet === 'turtle_helmet' ? 3 : 1);
+    const remaining = oxygen - elapsed * rate;
+    p.oxygen = remaining < 1e-8 ? 0 : remaining;
+    // Only the fraction of the frame spent without oxygen counts towards damage.
+    this.drowningTime = p.oxygen > 0 ? 0 : this.drowningTime + Math.max(0, -remaining / rate);
+    if (this.drowningTime >= 1 - 1e-8 && p.hp > 0) {
+      this.drowningTime = Math.max(0, this.drowningTime - 1);
+      p.hp = Math.max(0, p.hp - 2);
+      this.hooks.bus?.emit('player:damaged', { amount: 2, source: 'drowning' });
+    }
+  }
   private environment(dt: number) {
     const p = this.state;
+    const wasInWater = p.inWater;
+    let surface = -Infinity;
     p.inWater = p.inLava = false;
     let damage = 0,
       source = '';
-    for (let i = Math.floor(p.x - radius); i <= Math.floor(p.x + radius); i++)
-      for (let k = Math.floor(p.z - radius); k <= Math.floor(p.z + radius); k++)
+    // A swept collision can stop up to 0.16 / 1024 m short of a solid face.
+    const contact = radius + 0.0002;
+    for (let i = Math.floor(p.x - contact); i <= Math.floor(p.x + contact); i++)
+      for (let k = Math.floor(p.z - contact); k <= Math.floor(p.z + contact); k++)
         for (let j = Math.floor(p.y - 0.025); j <= Math.floor(p.y + this.height - 0.05); j++) {
           const b = this.blocks.get(this.world.getBlock(i, j, k));
+          if (b.key !== 'cactus_block' &&
+              (i > p.x + radius || i + 1 <= p.x - radius || k > p.z + radius || k + 1 <= p.z - radius))
+            continue;
           if (b.id === B.LAVA) p.inLava = true;
-          if (b.id === B.WATER) p.inWater = true;
+          if (b.id === B.WATER) {
+            p.inWater = true;
+            if (p.inBoat) surface = Math.max(surface, j + (14 - (this.world.getMeta(i, j, k) & 7)) / 16);
+          }
+          if ((p.fireResistanceTimer ?? 0) > 0 && (b.id === B.LAVA || b.id === B.MAGMA_BLOCK)) continue;
           if ((b.contactDamage ?? 0) > damage) {
             damage = b.contactDamage!;
             source = b.key;
           }
         }
+    if (p.inWater && !wasInWater) {
+      this.hooks.particles?.spawnWaterSplash(p);
+      this.hooks.bus?.emit('sound:play', { kind: 'splash' });
+    }
     p.hurtCooldown = Math.max(0, p.hurtCooldown - dt);
     if (damage && p.hurtCooldown <= 0 && p.gameMode === 'survival') {
       if ((p.regenTimer ?? 0) > 0) damage *= 0.5;
@@ -269,12 +314,18 @@ export class PlayerController {
       p.isGliding = false;
       p.rocketBoostTimer = 0;
     }
+    return surface;
   }
   update(delta: number, input: PlayerInput = this.readInput()) {
     const p = this.state,
       dt = clamp(delta, 0, 0.15);
     if (!dt) return;
-    this.environment(dt);
+    const surface = this.environment(dt);
+    if (p.inBoat && (!p.inWater || p.inLava || input.jump || input.sneak || input.toggleFlight)) {
+      p.inBoat = false;
+      this.hooks.bus?.emit('boat:toggled', { inBoat: false });
+    }
+    if (p.inBoat) p.isFlying = false;
     this.jumpAge += dt;
     const jump = input.jump && !this.prev.jump,
       liquid = p.inWater || p.inLava;
@@ -304,25 +355,37 @@ export class PlayerController {
       r = clamp(input.right ?? 0, -1, 1);
     if (p.isGliding) this.glide(dt, f, r);
     else {
+      const floor = this.blocks.get(
+        this.world.getBlock(Math.floor(p.x), Math.floor(p.y - 0.025), Math.floor(p.z))
+      );
+      const walking = !liquid && !p.isFlying && floor.solid;
+      const onIce = walking && floor.key.includes('ice');
+      const terrain =
+        walking && floor.id === B.SOUL_SAND ? (p.equipment.boots === 'netherite_boots' ? 0.95 : 0.62) : 1;
+      const baseSpeed = p.isFlying
+        ? 10
+        : p.inLava
+          ? 1.4
+          : p.inWater
+            ? 2.7 * (p.inBoat ? 2.4 : 1)
+            : p.isSneaking
+              ? 1.55
+              : input.sprint
+                ? 6.7
+                : 4.5;
       const speed =
-        (p.isFlying
-          ? 10
-          : p.inLava
-            ? 1.4
-            : p.inWater
-              ? 2.7
-              : p.isSneaking
-                ? 1.55
-                : input.sprint
-                  ? 6.7
-                  : 4.5) / Math.max(1, Math.hypot(f, r));
-      const a = 1 - Math.exp(-(p.onGround ? 23 : 9) * dt),
+        (baseSpeed * terrain * ((p.speedTimer ?? 0) > 0 ? 1.42 : 1)) / Math.max(1, Math.hypot(f, r));
+      const friction = onIce ? (f || r ? 4 : 0.85) : p.onGround ? 23 : 9;
+      const a = 1 - Math.exp(-friction * dt),
         s = Math.sin(p.yaw),
         c = Math.cos(p.yaw);
       p.vx += ((r * c - f * s) * speed - p.vx) * a;
       p.vz += ((-f * c - r * s) * speed - p.vz) * a;
       if (p.isFlying) p.vy += (9 * (Number(!!input.jump) - Number(!!input.sneak)) - p.vy) * a;
-      else if (liquid) p.vy += ((input.jump ? 3 : input.sneak ? -3 : -0.85) - p.vy) * a;
+      else if (p.inBoat) {
+        p.onGround = false;
+        p.vy = clamp(((surface - p.y) * (1 - Math.exp(-10 * dt))) / dt, -4, 5);
+      } else if (liquid) p.vy += ((input.jump ? 3 : input.sneak ? -3 : -0.85) - p.vy) * a;
       else if (
         this.blocks.isClimbable(this.world.getBlock(Math.floor(p.x), Math.floor(p.y + 0.4), Math.floor(p.z)))
       )
@@ -337,6 +400,16 @@ export class PlayerController {
       this.move('x', (p.vx * dt) / steps);
       this.move('z', (p.vz * dt) / steps);
       this.move('y', (p.vy * dt) / steps);
+    }
+    this.breathe(dt);
+    for (const key of [
+      'waterBreathingTimer',
+      'fireResistanceTimer',
+      'nightVisionTimer',
+      'speedTimer'
+    ] as const) {
+      const time = (p[key] ?? 0) - dt;
+      p[key] = time < 1e-8 ? 0 : time;
     }
     const rescueY = this.hooks.voidRescueY ?? this.world.voidRescueY ?? -5;
     if (p.y < rescueY) {

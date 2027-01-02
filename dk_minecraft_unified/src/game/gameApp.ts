@@ -5,6 +5,8 @@ import {
   type BlockMaterial,
   type SoundKind,
   type PlayerState,
+  type PlayPreset,
+  type RaycastHit,
   type WorldSaveSnapshot,
   type GameMode,
   type Difficulty,
@@ -35,6 +37,9 @@ import { PlayerController, type CameraFocus, type PlayerInput } from '../engine/
 import { PlayerModel } from '../engine/playerModel';
 import type { SceneManager } from '../engine/sceneManager';
 import { blocksCamera, raycastVoxel } from '../engine/raycaster';
+import { BuilderSystem } from '../systems/builderSystem';
+import { WeatherSystem } from '../systems/weatherSystem';
+import { AchievementSystem } from '../systems/achievementSystem';
 import { QuestSystem } from '../systems/questSystem';
 import { safeLanding } from '../entities/shared';
 import { Villager } from '../entities/mobs/villager';
@@ -46,6 +51,16 @@ export type StartOptions = {
   dimension: DimensionId;
   mode: GameMode;
   difficulty: Difficulty;
+  preset?: PlayPreset;
+  keepInventory?: boolean;
+  biomeId?: string;
+};
+const oceanBiome = 'warm_coral_ocean';
+export const presetDefaults: Record<PlayPreset, Pick<StartOptions, 'dimension' | 'mode' | 'difficulty' | 'biomeId'>> = {
+  survival: { dimension: 'overworld', mode: 'survival', difficulty: 'easy' },
+  ocean: { dimension: 'overworld', biomeId: oceanBiome, mode: 'survival', difficulty: 'easy' },
+  builder: { dimension: 'overworld', mode: 'creative', difficulty: 'peaceful' },
+  boss_rush: { dimension: 'end', mode: 'survival', difficulty: 'normal' }
 };
 type Save = WorldSaveSnapshot & { rings?: string[] };
 type Travel = GameEventMap['dimension:request_travel'];
@@ -123,6 +138,12 @@ export function overlapsPlayer(p: PlayerState, x: number, y: number, z: number) 
 export class GameApp {
   readonly bus = createEventBus();
   readonly quests: QuestSystem;
+  readonly builder = new BuilderSystem(this.bus, (x, y, z) => overlapsPlayer(this.player, x, y, z));
+  readonly weather = new WeatherSystem(this.bus);
+  readonly achievements = new AchievementSystem();
+  get effectiveWeather() {
+    return this.weather.getEffectiveWeather(this.biome);
+  }
   get regenTimer() {
     return this.player.regenTimer ?? 0;
   }
@@ -164,16 +185,25 @@ export class GameApp {
     readonly storage = new WorldStorage(),
     save?: Save,
     readonly view?: SceneManager,
-    private preview = false
+    private preview = false,
+    connect?: (bus: GameApp['bus']) => void
   ) {
     const { blocks, items, biomes, dimensions, registry, atlas } = content;
+    const preset = save ? save.playPreset ?? save.player.playPreset ?? 'survival' : options.preset ?? 'survival';
+    const defaults = presetDefaults[preset];
+    if (!save) {
+      if (preset === 'builder') options = { ...options, mode: defaults.mode, difficulty: defaults.difficulty };
+      if (preset === 'ocean') options = { ...options, dimension: defaults.dimension, biomeId: defaults.biomeId, mode: defaults.mode };
+      if (preset === 'boss_rush' && options.dimension !== 'nether' && options.dimension !== 'end')
+        options = { ...options, dimension: defaults.dimension, biomeId: undefined };
+    }
     if (!preview) this.profile.bind(this.bus);
     this.inv = new InventorySystem(items);
     this.name = save?.name ?? options.name;
     this.slotId =
       save?.slotId ?? 'dk-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 9);
     this.rings = new Set(save?.rings);
-    this.farm = new FarmingAndInteractSystem(this.bus, { blocks, items });
+    this.farm = new FarmingAndInteractSystem(this.bus, { blocks, items, particles: view?.particles });
     this.farm.time.dayClock = save?.dayClock ?? 0.18;
     this.farm.time.dayNumber = save?.dayNumber ?? 1;
     if (save) {
@@ -181,11 +211,15 @@ export class GameApp {
       this.farm.restoreChests(save.chests);
       this.farm.smelting.restore(save.furnaces);
     } else {
-      this.inv.applyDefaultStarterLoadout(this.bus);
-      this.inv.addItem('netherite_helmet');
-      this.inv.addItem('bow');
-      this.inv.addItem('arrow', 32);
+      this.inv.applyPresetLoadout(preset, this.bus);
+      if (preset === 'survival') {
+        this.inv.addItem('netherite_helmet');
+        this.inv.addItem('bow');
+        this.inv.addItem('arrow', 32);
+      }
     }
+    const targetBiomeId = options.biomeId && biomes.get(options.biomeId)?.dimension === options.dimension
+      ? options.biomeId : undefined;
     const dimension = save?.player.dimension ?? options.dimension;
     const start = dimensions.get(dimension)!.defaultSpawn;
     this.player = {
@@ -215,10 +249,21 @@ export class GameApp {
       difficulty: options.difficulty,
       cameraMode: 'third_back',
       ...structuredClone(save?.player),
+      playPreset: preset,
+      keepInventory: save ? save.player.keepInventory ?? true : options.keepInventory ?? true,
       equipment: this.inv.equipment
     };
     const p = this.player;
+    connect?.(this.bus);
     this.quests = new QuestSystem(this.bus, p, save);
+    this.achievements.restore(save);
+    if (!preview) this.achievements.bind(this.bus);
+    this.bus.on('achievement:unlocked', ({ title, xp }) => {
+      p.xp += xp;
+      p.level = Math.floor(p.xp / 100);
+      this.bus.emit('toast:show', { text: `🏆 업적 달성 · ${title} (+${xp} XP)`, tone: 'epic' });
+      this.bus.emit('sound:play', { kind: 'level_up' });
+    });
     this.mobs = new MobManager({
       registry,
       eventBus: this.bus,
@@ -295,7 +340,11 @@ export class GameApp {
         blocks.get(e.blockId).mapColor
       );
     });
-    this.bus.on('mob:killed', () => (p.xp += 3));
+    this.bus.on('mob:killed', ({ byPlayer, dimension }) => {
+      if (!byPlayer || dimension !== p.dimension) return;
+      p.xp += 3;
+      p.level = Math.floor(p.xp / 100);
+    });
     this.bus.on('item:smelted', (e) => (p.xp += e.count));
     this.bus.on('item:picked', (e) => {
       if (e.itemId === 'star_seed') this.toast('별 씨앗 획득 · ' + this.mobs.starSeedsCollected.size + '개');
@@ -310,9 +359,11 @@ export class GameApp {
       if (p.y < this.world.voidRescueY || p.hp <= 0) this.respawn();
       else this.syncMobs(0);
     } else {
-      this.land({ targetDimension: dimension });
+      this.land({ targetDimension: dimension, targetBiomeId });
       p.spawnPoint = { dimension, x: p.x, y: p.y, z: p.z };
     }
+    this.weather.update(0, this.biome);
+    if (save?.weather) this.weather.setWeather(save.weather);
   }
   get held() {
     return this.inv.getSelectedStack()?.itemId ?? null;
@@ -403,10 +454,12 @@ export class GameApp {
     p.dimension = dim.id;
     const id = req.targetBiomeId ?? dim.defaultBiomeId;
     const home = id === dim.defaultBiomeId;
-    const coord =
+    let coord =
       req.targetPos ??
       (home && dim.id !== 'nether' ? dim.defaultSpawn : w.findBiomeCoordinates(id)) ??
       dim.defaultSpawn;
+    // The landmark is on the beach. The pier extends north towards the monument.
+    if (id === oceanBiome && !req.targetPos) coord = { ...coord, z: coord.z - 5 };
     this.preload(coord);
     let pos = this.safeGround(coord, req.targetPos ? undefined : id) ?? this.safeGround(coord);
     if (!pos) {
@@ -431,15 +484,26 @@ export class GameApp {
       rocketFlight: false,
       onGround: true,
       inWater: false,
+      inBoat: false,
+      submerged: false,
       inLava: false,
       yaw: dim.id === 'end' ? (home ? -0.57 : -2.3) : home ? -2.55 : 0,
       pitch: dim.id === 'end' ? 0.21 : -0.14
     });
+    if (id === 'soul_sand_valley' && !req.targetPos) {
+      const arch = w.getMarkers('soul_fossil')[0];
+      if (arch) {
+        const dx = arch.x + 0.5 - p.x, dz = arch.z + 0.5 - p.z;
+        p.yaw = Math.atan2(-dx, -dz);
+        p.pitch = Math.atan2(arch.y + 5 - this.controller.getEyePosition().y, Math.hypot(dx, dz));
+      }
+    }
     this.cancelAttack();
     this.mobs.combat.clearProjectiles();
     this.bus.emit('dimension:changed', { from, to: dim.id });
     this.syncMobs(0);
     this.enterBiome();
+    this.weather.update(0, this.biome);
   }
   travel(targetDimension: DimensionId, targetBiomeId?: string, targetPos?: Vec3) {
     if (
@@ -476,8 +540,25 @@ export class GameApp {
     p.hunger = p.maxHunger;
     p.hurtCooldown = 2;
     p.regenTimer = 0;
+    p.oxygen = p.maxOxygen;
+    p.waterBreathingTimer = p.fireResistanceTimer = p.nightVisionTimer = p.speedTimer = 0;
+    if (!p.keepInventory) {
+      const drop = (itemId: string, count = 1) =>
+        this.mobs.drops.spawn(itemId, count, { x: p.x, y: p.y + 1.3, z: p.z }, p.dimension);
+      for (const slots of [this.inv.hotbar, this.inv.bag]) {
+        for (const stack of slots) if (stack) drop(stack.itemId, stack.count);
+        slots.fill(null);
+      }
+      for (const slot of armorSlots) {
+        const id = p.equipment[slot];
+        if (id) drop(id);
+        p.equipment[slot] = null;
+      }
+      if (p.equipment.elytraEquipped) drop('elytra');
+      p.equipment.elytraEquipped = false;
+    }
     this.land({ targetDimension: p.spawnPoint.dimension, targetPos: p.spawnPoint });
-    this.toast('가방과 장비를 그대로 갖고 돌아왔다.');
+    this.toast(p.keepInventory ? '가방과 장비를 그대로 갖고 돌아왔다.' : '쓰러진 곳에 아이템과 장비를 떨어뜨렸다.');
     void this.save();
   }
   private enterBiome() {
@@ -520,7 +601,10 @@ export class GameApp {
   }
   snapshot(): Save {
     return {
-      version: 1,
+      version: 2,
+      playPreset: this.player.playPreset,
+      weather: this.weather.weather,
+      ...this.achievements.serialize(),
       slotId: this.slotId,
       name: this.name,
       seed: this.world.seed,
@@ -596,6 +680,12 @@ export class GameApp {
   }
   hint({ hit, mob } = this.aim()) {
     const id = this.held;
+    if (id === 'trident') return this.canDash ? '급류 돌진' : '삼지창 던지기';
+    if (id === 'snowball') return '눈덩이 던지기';
+    if (id === 'oak_boat')
+      return this.player.inBoat ? '보트에서 내리기' : this.player.inWater ? '보트 타기' : '물에서 보트 타기';
+    if (id?.endsWith('_potion')) return '물약 마시기';
+    if (id === 'builder_wand') return hit.hit ? '브러시 사용' : '블록을 조준하세요';
     if (mob?.type === 'villager') return mob.aiState === 'flee' ? '' : '주민 거래';
     if (mob?.type === 'piglin' && mob.aiState === 'neutral' && id === 'gold_ingot') return '피글린 물물교환';
     if (mob?.type === 'lanterntail' && (id === 'gold_nugget' || id === 'gold_ingot'))
@@ -645,7 +735,32 @@ export class GameApp {
       ) return dest;
     }
   }
-  use() {
+  private get canDash() {
+    const weather = this.effectiveWeather;
+    return this.player.inWater || weather === 'rain' || weather === 'storm';
+  }
+  private build(hit: RaycastHit, stamp: boolean) {
+    const p = this.player;
+    if (p.gameMode !== 'creative' && p.playPreset !== 'builder')
+      return this.toast('설정에서 크리에이티브 모드를 선택하세요.');
+    if (!hit.hit) return this.toast('설치할 블록 면을 조준하세요.');
+    const x = hit.x + hit.nx, y = hit.y + hit.ny, z = hit.z + hit.nz;
+    if (stamp) return this.builder.stampBlueprint(this.world, x, y, z);
+    const key = this.inv.hotbar
+      .map(s => s && this.content.items.get(s.itemId))
+      .find(item => item?.category === 'block' && item.placesBlockKey)?.placesBlockKey;
+    const block = this.content.blocks.resolveId(key ?? 'red_brick');
+    return this.builder.applyBrush(this.world, x, y, z, block, p.yaw);
+  }
+  stampSelectedBlueprint() {
+    return this.build(this.aim().hit, true);
+  }
+  undoBuild() {
+    const undone = this.builder.undo(this.world);
+    this.toast(undone ? '마지막 건축을 되돌렸습니다.' : '건축 기록이 없거나 복원할 자리에 서 있습니다.');
+    return undone;
+  }
+  use(shift = this.player.isSneaking) {
     const { origin, dir, mob, cameraRay, hit: h } = this.aim();
     const id = this.held,
       p = this.player,
@@ -653,6 +768,21 @@ export class GameApp {
       inv = this.inv,
       combat = this.mobs.combat;
     this.model.swing();
+    if (id === 'trident') return this.canDash
+      ? combat.riptideDash(p, dir, this.effectiveWeather)
+      : combat.throwTrident(origin, dir, this.effectiveWeather);
+    if (id === 'snowball' && this.consume(id)) return combat.throwSnowball(origin, dir);
+    if (id === 'oak_boat') {
+      if (!p.inBoat && (!p.inWater || p.inLava)) return this.toast('물에 들어간 뒤 보트를 사용하세요.');
+      p.inBoat = !p.inBoat;
+      this.bus.emit('boat:toggled', { inBoat: p.inBoat });
+      return this.toast(p.inBoat ? '보트에 탔습니다.' : '보트에서 내렸습니다.');
+    }
+    if (id?.endsWith('_potion')) {
+      if (inv.drinkPotion(p, this.bus, id)) this.toast(this.content.items.get(id)!.name + ' 사용');
+      return;
+    }
+    if (id === 'builder_wand') return this.build(h, shift);
     if (mob && combat.tryInteractMob(origin, dir, id, this.consume, { targetMob: mob, cameraRay })) {
       if (mob?.type === 'lanterntail') this.profile.recordLanternCalmed();
       return;
@@ -778,6 +908,14 @@ export class GameApp {
   }
   private attack(dt: number, aim: ReturnType<GameApp['aim']>, tap: boolean) {
     const { origin, dir, mob, cameraRay, hit: h } = aim;
+    // An incoming fireball outranks the block or mob under the crosshair.
+    if (this.mobs.combat.deflectFireball(origin, dir)) {
+      this.heldAction = { item: this.held, mode: 'combat' };
+      this.cancelAttack();
+      this.attackDelay = 0.26;
+      this.model.swing();
+      return;
+    }
     const sword = this.content.items.get(this.held ?? '')?.toolKind === 'sword';
     // A single press cannot dig through a defeated mob or hit livestock after breaking a block.
     if (tap || this.heldAction?.item !== this.held) this.heldAction = undefined;
@@ -901,6 +1039,7 @@ export class GameApp {
       return;
     }
     this.enterBiome();
+    this.weather.update(dt, this.biome);
     let aim = this.aim();
     if (attack || attackTap) {
       this.attack(dt, aim, attackTap);
@@ -959,7 +1098,11 @@ export class GameApp {
       this.model.fpRoot.position.x *= view.camera.aspect * 0.75;
       this.model.fpRoot.rotation.z += 0.48;
     }
-    view.update(dt, this.biome, this.farm.time.dayClock, p);
+    view.update(dt, this.biome, this.farm.time.dayClock, p, {
+      weather: this.effectiveWeather,
+      submerged: p.submerged,
+      nightVision: (p.nightVisionTimer ?? 0) > 0
+    });
     const fog = view.scene.fog;
     if (fog instanceof THREE.Fog) {
       fog.near = Math.min(fog.near, this.distance * 8);
@@ -976,6 +1119,7 @@ export class GameApp {
   dispose() {
     this.offChorus();
     this.quests.dispose();
+    this.achievements.dispose();
     this.profile.dispose();
     this.controller.dispose();
     this.model.dispose();

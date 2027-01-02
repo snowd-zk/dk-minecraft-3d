@@ -1,4 +1,5 @@
-import { QUESTS } from '../src/systems/questSystem';
+import { ACHIEVEMENTS } from '../src/systems/achievementSystem';
+import { QUESTS, STORY_CHAPTERS } from '../src/systems/questSystem';
 import * as THREE from 'three';
 import { SceneManager } from '../src/engine/sceneManager';
 import { raycastVoxel } from '../src/engine/raycaster';
@@ -17,8 +18,8 @@ const start: StartOptions = {
   seed: 2027
 };
 const sessions: GameApp[] = [];
-function boot(dimension = 'overworld') {
-  const g = new GameApp(new GameContent(), { ...start, dimension });
+function boot(dimension = 'overworld', options: Partial<StartOptions> = {}) {
+  const g = new GameApp(new GameContent(), { ...start, dimension, ...options });
   sessions.push(g);
   return g;
 }
@@ -194,12 +195,12 @@ it.each(['overworld', 'nether', 'end'])('boots %s with starter gear on safe grou
   expect(p.equipment).toBe(inv.equipment);
   expect(inv.hasGoldArmor() && p.equipment.elytraEquipped).toBe(true);
 });
-it('derives all explorer tabs from discovery and includes a tenth plugin', () => {
+it('derives all explorer tabs from discovery and includes a fifteenth plugin', () => {
   const c = new GameContent();
   const list = () => explorer(c).flatMap((d) => d.biomes);
-  expect(list()).toHaveLength(9);
+  expect(list()).toHaveLength(14);
   c.biomes.register({ ...list()[0], id: 'dk_test', name: '테스트 숲' });
-  expect(list()).toHaveLength(10);
+  expect(list()).toHaveLength(15);
   expect(list().some((b) => b.id === 'dk_test')).toBe(true);
 });
 it('travels via event and warp, restores edits and synchronizes the boss', async () => {
@@ -306,6 +307,7 @@ it('converts one tossed gold ingot into a neutral piglin barter', () => {
 it('awards a ring only once and counts marker pickups once', () => {
   const g = boot(),
     p = g.player;
+  const initialXp = p.xp;
   const m = g.world.getMarkers('sky_ring')[0];
   Object.assign(p, {
     x: m.x + 0.5,
@@ -319,7 +321,7 @@ it('awards a ring only once and counts marker pickups once', () => {
   });
   g.tick(0.03);
   expect(g.rings.size).toBe(1);
-  expect(p.xp).toBe(10);
+  expect(p.xp).toBe(initialXp + 10);
   Object.assign(p, { x: 0.5, y: 54, z: 0.5, vx: 0, vy: 0, vz: 0, isGliding: false });
   const seed = g.world.addMarker({ type: 'star_seed', x: 0, y: 54.6, z: 0 });
   g.tick(0.02);
@@ -1233,7 +1235,7 @@ it('reopens a world with mining progress and counts wool only when collected fro
   const { world, farm, player, inv, mobs } = next;
   world.setBlock(3, 80, 0, B.BIRCH_LOG);
   farm.breakBlock(world, player, inv, 3, 80, 0);
-  expect(player.xp).toBe(25);
+  expect(player.xp).toBe(saved!.player.xp + 25);
   inv.selectSlot(0);
   inv.hotbar[0] = { itemId: 'crafting_table', count: 1 };
   expect(farm.placeBlock(world, player, inv, 2, 54, 0)).toBe(true);
@@ -1327,7 +1329,8 @@ it('matches note particles and names to eight pitches from manual and powered no
   world.setBlock(1, 54, 2, B.LEVER);
   farm.interactBlock(world, player, inv, 1, 54, 2);
   for (let i = 0; i < 7; i++) farm.interactBlock(world, player, inv, 1, 54, 1);
-  expect(labels).toEqual(['도', '레', '미', '파', '솔', '라', '시', '높은 도'].map((n) => '♪ ' + n));
+  expect(labels.filter((text) => text.includes('신호를 보내요'))).toHaveLength(1);
+  expect(labels.filter((text) => text.startsWith('♪ '))).toEqual(['도', '레', '미', '파', '솔', '라', '시', '높은 도'].map((n) => '♪ ' + n));
   expect(new Set(notes.mock.calls.map((call) => call[1])).size).toBe(8);
 });
 
@@ -1351,11 +1354,11 @@ it('credits a rocket flight through a previously cleared ring without duplicatin
   g.rocket();
   g.tick(0.03);
   expect(g.quests.getCurrentQuest()?.id).toBe('circuit');
-  expect(g.player.xp).toBe(QUESTS[8].xp);
+  expect(g.player.xp).toBe(save.player.xp + QUESTS[8].xp);
   expect(g.rings.size).toBe(1);
 });
 
-it('collects a Nether marker and completes the story from real crystal and dragon deaths', async () => {
+it('continues from the dragon through the ocean and expedition to the final fireball', async () => {
   const first = boot('nether');
   const save = first.snapshot();
   save.completedQuests = QUESTS.slice(0, 13).map((q) => q.id);
@@ -1374,11 +1377,32 @@ it('collects a Nether marker and completes the story from real crystal and drago
     mobs.find((m) => m.type === 'ender_dragon')!,
     1000
   );
-  expect(g.quests.getProgressSummary().percent).toBe(100);
+  expect(STORY_CHAPTERS).toHaveLength(7);
+  expect(g.quests.getProgressSummary()).toMatchObject({ completed: 15, total: 24 });
+  expect(g.quests.getCurrentQuest()?.id).toBe('ocean_visit');
+  g.warp('warm_coral_ocean');
+  Object.assign(g.player, { y: 37, z: -130.5 });
+  g.tick(0.05);
+  expect(g.quests.getCurrentQuest()?.id).toBe('guardian_slay');
+  const guardian = g.mobs.listInDimension('overworld').find(m => m.type === 'guardian')!;
+  g.mobs.damageMob(guardian, 100);
+  for (const id of ['frozen_peaks', 'desert_pyramid', 'cherry_grove']) g.warp(id);
+  expect(g.quests.getCurrentQuest()?.id).toBe('potion_craft');
+  g.inv.addItem('ink_sac');
+  g.inv.addItem('glass', 2);
+  expect(g.crafting.craft('night_vision_potion', g.inv, false)).toBe(true);
+  g.warp('soul_sand_valley');
+  expect(g.quests.getCurrentQuest()?.id).toBe('ghast_deflect');
+  reflectAtBlock(g);
+  expect(g.quests.getProgressSummary()).toMatchObject({ completed: 24, total: 24, percent: 100 });
   await g.save();
   const stored = await g.storage.loadWorld(g.slotId);
   expect(stored?.completedQuests).toEqual(QUESTS.map((q) => q.id));
   expect(stored?.dragonDefeated).toBe(true);
+  const restored = new GameApp(g.content, start, g.storage, stored!);
+  sessions.push(restored);
+  expect(restored.quests.getProgressSummary()).toEqual(g.quests.getProgressSummary());
+  expect(restored.achievements.getSummary()).toEqual(g.achievements.getSummary());
   await g.storage.deleteWorld(g.slotId);
 });
 
@@ -1421,4 +1445,281 @@ it('halves contact damage during the golden shield and ends protection on respaw
   p.hp = 0;
   g.tick(0.05);
   expect(g.regenTimer).toBe(0);
+});
+
+function reflectAtBlock(g: GameApp) {
+  const { player: p, world: w } = g;
+  const x = Math.floor(p.x), z = Math.floor(p.z);
+  Object.assign(p, { x: x + 0.5, y: 79, z: z + 0.5, yaw: 0, pitch: 0, vx: 0, vy: 0, vz: 0 });
+  w.setBlock(x, 78, z, B.STONE);
+  for (let i = 0; i < 4; i++) {
+    w.setBlock(x, 79, z - i, B.AIR);
+    w.setBlock(x, 80, z - i, B.AIR);
+  }
+  w.setBlock(x, 80, z - 4, B.STONE);
+  g.inv.selectSlot(1);
+  expect(g.aim().hit.blockId).toBe(B.STONE);
+  // An attack already in progress must not delay reflection until the next swing.
+  g.tick(0.02, {}, true, true);
+  expect(g.progress).toBeGreaterThan(0);
+  const { origin, dir } = g.aim();
+  const reflected = vi.fn();
+  g.bus.on('ghast:deflected', reflected);
+  g.mobs.combat.shoot('fireball', origin.clone().addScaledVector(dir, 2), origin, 8, 'ghast');
+  g.tick(0.02, {}, true);
+  expect(reflected).toHaveBeenCalledOnce();
+  expect(g.progress).toBe(0);
+  expect(w.getBlock(x, 80, z - 4)).toBe(B.STONE);
+}
+
+it('starts on the pier, sails, dives on hard, drinks and dashes with the trident', async () => {
+  const g = boot('end', { preset: 'ocean', difficulty: 'hard', keepInventory: false });
+  const { player: p, inv, world } = g;
+  expect(g.biome.id).toBe('warm_coral_ocean');
+  expect(p).toMatchObject({ dimension: 'overworld', playPreset: 'ocean', difficulty: 'hard', y: 44 });
+  expect(world.getBlock(p.x, p.y - 1, p.z)).toBe(B.OAK_PLANKS);
+  expect(world.getMarkers('ocean_monument').length).toBeGreaterThan(0);
+  expect(g.mobs.listInDimension('overworld').some(m => m.type === 'guardian')).toBe(true);
+  expect(inv.countItem('sea_lantern')).toBe(16);
+  expect(p.equipment.helmet).toBe('turtle_helmet');
+  expect(g.held).toBe('trident');
+  const thrown = vi.spyOn(g.mobs.combat, 'throwTrident');
+  g.use();
+  expect(thrown).toHaveBeenCalledOnce();
+  const boat: boolean[] = [];
+  g.bus.on('boat:toggled', e => boat.push(e.inBoat));
+  Object.assign(p, { y: 42, z: -130.5 });
+  g.tick(0.05);
+  inv.selectSlot(1);
+  g.use();
+  g.tick(0.05);
+  expect(p.inBoat).toBe(true);
+  g.use();
+  expect(boat).toEqual([true, false]);
+  Object.assign(p, { y: 37, vy: 0 });
+  g.tick(0.05);
+  expect(p.submerged).toBe(true);
+  expect(p.oxygen).toBeCloseTo(20 - 0.05 * 1.35 / 3, 6);
+  const oxygen = p.oxygen;
+  inv.selectSlot(2);
+  const before = p.xp;
+  const notices: string[] = [];
+  g.bus.on('toast:show', e => { if (e.tone === 'epic') notices.push(e.text); });
+  g.use();
+  expect(p.waterBreathingTimer).toBe(90);
+  expect(inv.countItem('water_breathing_potion')).toBe(5);
+  expect(p.xp).toBe(before + 40);
+  expect(notices[0]).toContain('물속의 숨');
+  g.tick(0.05);
+  expect(p.oxygen).toBe(oxygen);
+  inv.selectSlot(3);
+  g.use();
+  expect(p.nightVisionTimer).toBe(90);
+  inv.selectSlot(0);
+  g.use();
+  expect(p.vz).toBeLessThan(-30);
+  expect(thrown).toHaveBeenCalledOnce();
+  expect(g.snapshot().achievements).toEqual(expect.arrayContaining(['coral', 'sail', 'diver', 'riptide']));
+  g.weather.setWeather('storm');
+  await g.save();
+  const reload = new GameApp(g.content, start, g.storage, (await g.storage.loadWorld(g.slotId))!);
+  sessions.push(reload);
+  expect(reload.player).toMatchObject({
+    playPreset: 'ocean', keepInventory: false, difficulty: 'hard', oxygen, nightVisionTimer: 90, xp: p.xp
+  });
+  expect(reload.effectiveWeather).toBe('storm');
+  expect(reload.achievements.getSummary()).toEqual(g.achievements.getSummary());
+  reload.inv.selectSlot(2);
+  reload.use();
+  expect(reload.player.xp).toBe(p.xp);
+  await g.storage.deleteWorld(g.slotId);
+});
+
+it('applies each brush and undoes both direct and Shift blueprint placement', () => {
+  const g = boot('overworld', { preset: 'builder' });
+  expect(g.player).toMatchObject({ gameMode: 'creative', difficulty: 'peaceful' });
+  expect(g.held).toBe('builder_wand');
+  Object.assign(g.player, { y: 80, yaw: 0, pitch: 0 });
+  g.world.setBlock(0, 81, -5, B.STONE);
+  for (const mode of ['single', 'floor_3x3', 'wall_3x3'] as const) {
+    g.builder.brush = mode;
+    expect(g.use()).toBe(mode === 'single' ? 1 : 9);
+    expect(g.world.getBlock(0, 81, -4)).toBe(B.OAK_PLANKS);
+    if (mode === 'floor_3x3') expect(g.world.getBlock(1, 81, -3)).toBe(B.OAK_PLANKS);
+    if (mode === 'wall_3x3') expect(g.world.getBlock(-1, 83, -4)).toBe(B.OAK_PLANKS);
+    expect(g.undoBuild()).toBe(true);
+    expect(g.world.getBlock(0, 81, -4)).toBe(B.AIR);
+  }
+  g.builder.blueprint = 'lighthouse';
+  g.use(true);
+  expect(g.world.getBlock(0, 90, -4)).toBe(B.GLOWSTONE);
+  expect(g.snapshot().achievements).toContain('lighthouse');
+  expect(g.undoBuild()).toBe(true);
+  expect(g.world.getBlock(0, 90, -4)).toBe(B.AIR);
+  g.builder.blueprint = 'bridge';
+  g.stampSelectedBlueprint();
+  expect(g.world.getBlock(1, 82, -4)).toBe(B.OAK_FENCE);
+  expect(g.undoBuild()).toBe(true);
+  expect(g.undoBuild()).toBe(false);
+});
+
+it.each(['overworld', 'nether'])('equips boss rush when requested from %s', dimension => {
+  const g = boot(dimension, { preset: 'boss_rush', difficulty: 'hard' });
+  expect(g.player.dimension).toBe(dimension === 'nether' ? 'nether' : 'end');
+  if (dimension !== 'nether') expect(g.boss?.visible).toBe(true);
+  expect(g.held).toBe('netherite_sword');
+  for (const slot of ['helmet', 'chestplate', 'leggings', 'boots'] as const)
+    expect(g.player.equipment[slot]).toBe('netherite_' + slot);
+  expect(g.inv.countItem('arrow')).toBe(64);
+  g.inv.selectSlot(5);
+  g.use();
+  expect(g.player.fireResistanceTimer).toBe(90);
+  g.inv.selectSlot(6);
+  g.use();
+  expect(g.player.speedTimer).toBe(60);
+  g.player.keepInventory = false;
+  g.player.hp = 0;
+  g.tick(0.02);
+  expect(g.inv.countItem('arrow')).toBe(0);
+  expect(g.player.equipment.helmet).toBeNull();
+  expect(g.mobs.drops.listInDimension(g.player.dimension).some(d => d.itemId === 'netherite_helmet')).toBe(true);
+});
+
+it('switches precipitation, dashes in rain and storms, and consumes a snowball', () => {
+  const g = boot('overworld', { preset: 'ocean' });
+  const changed: string[] = [];
+  g.bus.on('weather:changed', ({ weather }) => changed.push(weather));
+  const dash = vi.fn();
+  g.bus.on('trident:riptide', dash);
+  for (const weather of ['rain', 'storm', 'snow', 'clear'] as const) {
+    g.weather.setWeather(weather);
+    expect(g.effectiveWeather).toBe(weather);
+    g.use();
+  }
+  expect(changed).toEqual(['rain', 'storm', 'snow', 'clear']);
+  expect(dash).toHaveBeenCalledTimes(2);
+  g.inv.hotbar[0] = { itemId: 'snowball', count: 2 };
+  const snow = vi.spyOn(g.mobs.combat, 'throwSnowball');
+  g.use();
+  expect(snow).toHaveBeenCalledOnce();
+  expect(g.inv.countItem('snowball')).toBe(1);
+});
+
+it('restores all 28 achievements after reflection with no duplicate XP on reload', async () => {
+  const g = boot();
+  const earned = ACHIEVEMENTS.filter(a => a.id !== 'deflect' && a.id !== 'all').map(a => a.id);
+  g.achievements.restore({ achievements: earned });
+  const xp = g.player.xp;
+  reflectAtBlock(g);
+  expect(g.player.xp).toBe(xp + 300);
+  expect(g.achievements.getSummary()).toMatchObject({ total: 28, unlocked: 28, percent: 100 });
+  await g.save();
+  const reload = new GameApp(g.content, start, g.storage, (await g.storage.loadWorld(g.slotId))!);
+  sessions.push(reload);
+  reload.tick(0.02);
+  expect(reload.achievements.getSummary()).toEqual(g.achievements.getSummary());
+  expect(reload.player.xp).toBe(g.player.xp);
+  await g.storage.deleteWorld(g.slotId);
+});
+
+it('passes local weather, immersion and night vision from simulation to the scene', () => {
+  const { g, view } = cameraRig();
+  const draw = vi.spyOn(view, 'update');
+  const update = vi.spyOn(g.weather, 'update');
+  g.weather.setWeather('rain');
+  g.world.setBlock(0, 86, 0, B.WATER);
+  g.inv.hotbar[0] = { itemId: 'night_vision_potion', count: 1 };
+  g.use();
+  g.render(0.02, g.tick(0.02));
+  expect(update).toHaveBeenCalledWith(0.02, g.biome);
+  expect(draw.mock.calls.at(-1)?.[4]).toEqual({ weather: 'rain', submerged: true, nightVision: true });
+  g.world.setBlock(0, 86, 0, B.AIR);
+  g.player.nightVisionTimer = 0.01;
+  g.render(0.02, g.tick(0.02));
+  expect(draw.mock.calls.at(-1)?.[4]).toEqual({ weather: 'rain', submerged: false, nightVision: false });
+});
+
+it('requires water before awarding the sailing achievement', () => {
+  const g = boot('overworld', { preset: 'ocean' });
+  g.inv.selectSlot(1);
+  const toggle = vi.fn();
+  g.bus.on('boat:toggled', toggle);
+  g.use();
+  expect(toggle).not.toHaveBeenCalled();
+  expect(g.snapshot().achievements).not.toContain('sail');
+  expect(g.player.inBoat).toBe(false);
+});
+
+it('does not grant XP for sunlight kills or kills in another dimension', () => {
+  const g = boot('overworld', { difficulty: 'hard' });
+  const xp = g.player.xp;
+  const death = { mobType: 'sheep', x: 0, y: 55, z: 0, dimension: 'overworld' };
+  g.bus.emit('mob:killed', { ...death, byPlayer: false });
+  g.bus.emit('mob:killed', { ...death, dimension: 'nether', byPlayer: true });
+  expect(g.player.xp).toBe(xp);
+  g.bus.emit('mob:killed', { ...death, byPlayer: true });
+  expect(g.player.xp).toBe(xp + 4.5);
+});
+
+it('faces the fossil arch on arrival in the soul sand valley', () => {
+  const g = boot();
+  g.warp('soul_sand_valley');
+  const [arch] = g.world.getMarkers('soul_fossil');
+  const sight = new THREE.Vector3(arch.x + 0.5, arch.y + 5, arch.z + 0.5)
+    .sub(g.controller.getEyePosition()).normalize();
+  expect(g.controller.getLookDirection().dot(sight)).toBeGreaterThan(0.98);
+});
+
+it('rejects a brush or blueprint that would trap the player without partial edits', () => {
+  const g = boot('overworld', { preset: 'builder' });
+  Object.assign(g.player, { y: 80, yaw: 0, pitch: 0 });
+  g.world.setBlock(0, 81, -2, B.STONE);
+  g.builder.brush = 'floor_3x3';
+  g.use();
+  expect(g.world.getBlock(0, 81, 0)).toBe(B.AIR);
+  expect(g.world.getBlock(1, 81, -1)).toBe(B.AIR);
+  g.stampSelectedBlueprint();
+  expect(g.world.getBlock(0, 81, 0)).toBe(B.AIR);
+  expect(g.undoBuild()).toBe(false);
+});
+
+it('applies cactus damage on side contact without entering the solid block', () => {
+  const g = boot();
+  const { player: p, world: w } = g;
+  Object.assign(p, { x: 0.5, y: 80, z: 0.5, yaw: 0 });
+  w.setBlock(0, 79, 0, B.SAND);
+  w.setBlock(0, 80, -1, w.blocks.resolveId('cactus_block'));
+  for (let i = 0; i < 20; i++) g.controller.update(1 / 60, { forward: 1 });
+  expect(p.z).toBeCloseTo(0.295, 3);
+  expect(p.hp).toBeLessThan(p.maxHp);
+});
+
+it('keeps the full bridge beyond the player and delays undo until its old cells are clear', () => {
+  const g = boot('overworld', { preset: 'builder' });
+  Object.assign(g.player, { y: 80, yaw: 0, pitch: 0 });
+  g.world.setBlock(0, 81, -5, B.STONE);
+  g.builder.blueprint = 'bridge';
+  expect(g.stampSelectedBlueprint()).toBe(45);
+  expect(g.world.getBlock(0, 81, 0)).toBe(B.AIR);
+  for (let z = -9; z < 0; z++) expect(g.world.getBlock(0, 81, z)).toBe(B.OAK_PLANKS);
+  g.world.setBlock(0, 81, -5, B.AIR);
+  g.player.z = -4.5;
+  expect(g.undoBuild()).toBe(false);
+  g.player.z = 0.5;
+  expect(g.undoBuild()).toBe(true);
+  expect(g.world.getBlock(0, 81, -5)).toBe(B.STONE);
+});
+
+it('uses the landmark climate across the whole reef, oasis and ice field without changing terrain noise', () => {
+  const g = boot('overworld', { preset: 'ocean' });
+  const w = g.world;
+  expect(w.getBiomeAt(-119.5, -135.5).id).toBe('warm_coral_ocean');
+  expect(w.getBiomeAt(-103.5, -119.5).id).toBe('warm_coral_ocean');
+  expect(w.getBiomeAt(197, -116).id).toBe('desert_pyramid');
+  expect(w.getBiomeAt(-165, 135).id).toBe('frozen_peaks');
+  expect(w.getBiomeAt(200, 105).id).toBe('cherry_grove');
+  expect(g.content.biomes.pickBiomeAt('overworld', -119.5, -135.5, w.seed).id).toBe('oak_birch_forest');
+  g.weather.setWeather('rain');
+  expect(g.weather.getEffectiveWeather(w.getBiomeAt(-165, 135))).toBe('snow');
+  expect(g.weather.getEffectiveWeather(w.getBiomeAt(197, -116))).toBe('clear');
 });

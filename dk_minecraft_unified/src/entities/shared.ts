@@ -180,6 +180,13 @@ export abstract class BaseMob implements MobEntity {
       });
     }
   }
+  knockback(direction: Vec3) {
+    this.vx = direction.x * 6;
+    this.vz = direction.z * 6;
+    this.vy = Math.max(2.4, direction.y * 6);
+    this.grounded = false;
+    this.knockbackTimer = 0.22;
+  }
   protected drop(ctx: MobUpdateContext, id: string, count = 1, velocity?: Vec3) {
     ctx.spawnDrop(id, count, above(this, 0.45), this.dimension, velocity);
   }

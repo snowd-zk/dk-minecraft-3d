@@ -327,7 +327,12 @@ const ingredients: Record<string, [string, string, number?]> = {
   paper: ['종이', 'fff6df'],
   egg: ['달걀', 'fff4d8'],
   feather: ['깃털', 'edecef'],
-  bone: ['뼈', 'e6ddca']
+  bone: ['뼈', 'e6ddca'],
+  prismarine_shard: ['프리즈머린 조각', '4ec5ad'],
+  heart_of_the_sea: ['바다의 심장', '288bde'],
+  ink_sac: ['먹물', '48456b'],
+  honeycomb: ['벌집 조각', 'ffa82b'],
+  ghast_tear: ['가스트의 눈물', 'cdf2ef']
 };
 export class ItemRegistry {
   private items = new Map<ItemId, ItemDefinition>();
@@ -380,7 +385,9 @@ export class ItemRegistry {
       raw_porkchop: ['생 돼지고기', 3, 'f89093'],
       cooked_porkchop: ['구운 돼지고기', 8, 'b25833'],
       chorus_fruit: ['후렴과', 4, 'b782bc'],
-      carrot: ['당근', 3, 'ff8628']
+      carrot: ['당근', 3, 'ff8628'],
+      kelp: ['다시마', 2, '67ae45'],
+      tropical_fish_item: ['열대어', 3, 'ff843c']
     };
     for (const [id, [name, foodRestore, color, healRestore]] of Object.entries(food))
       this.registerCustomItem({
@@ -394,6 +401,24 @@ export class ItemRegistry {
         placesBlockKey: id === 'carrot' ? 'carrot_crop' : undefined
       });
     const special: Record<string, [string, Partial<ItemDefinition>?]> = {
+      trident: ['삼지창', { category: 'weapon', toolKind: 'trident', attackDamage: 9, iconColor: '#36c9c2' }],
+      builder_wand: ['건축 지팡이', { category: 'tool', toolKind: 'wand', iconColor: '#f5c747' }],
+      oak_boat: ['참나무 보트', { iconColor: '#b7854b' }],
+      turtle_helmet: [
+        '거북 등딱지 투구',
+        {
+          category: 'armor',
+          armorSlot: 'helmet',
+          armorMaterial: 'turtle',
+          armorDefense: 2,
+          iconColor: '#3ea357'
+        }
+      ],
+      water_breathing_potion: ['수중 호흡 물약', { category: 'food', maxStack: 16, iconColor: '#39a7ff' }],
+      fire_resistance_potion: ['화염 저항 물약', { category: 'food', maxStack: 16, iconColor: '#ff7b29' }],
+      night_vision_potion: ['야간 투시 물약', { category: 'food', maxStack: 16, iconColor: '#6663ff' }],
+      swiftness_potion: ['신속 물약', { category: 'food', maxStack: 16, iconColor: '#7be6ff' }],
+      snowball: ['눈덩이', { maxStack: 16, iconColor: '#e6f6ff' }],
       elytra: [
         '겉날개',
         {
@@ -427,9 +452,19 @@ export class ItemRegistry {
     };
     for (const [id, [name, def]] of Object.entries(special))
       this.registerCustomItem({ id, name, category: 'special', maxStack: 1, ...def });
+    // A biome can supply the actual block and its face tile before or after item setup.
+    if (!this.items.has('sponge'))
+      this.registerCustomItem({
+        id: 'sponge',
+        name: '스펀지',
+        category: 'block',
+        maxStack: 64,
+        iconColor: '#edcf55',
+        placesBlockKey: 'sponge'
+      });
   }
   registerBlock(b: BlockDefinition) {
-    if (this.items.has(b.key)) return;
+    if (this.items.has(b.key) && b.key !== 'sponge') return;
     this.registerCustomItem({
       id: b.key,
       name: b.name,

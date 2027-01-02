@@ -11,6 +11,8 @@ export class PlayerModel {
   private palette = new Map<string, THREE.MeshStandardMaterial>();
   private pivot = this.group(this.root, 0, 0.92, 0);
   private head = this.group(this.pivot, 0, 0.46, 0);
+  private boat = this.group(this.root, 0, 0, 0);
+  private shell = this.group(this.head, 0, 0, 0);
   private arms = [-1, 1].map((s) => this.group(this.pivot, 0.37 * s, 0.37, 0));
   private legs = [-1, 1].map((s) => this.group(this.pivot, 0.134 * s, -0.16, 0));
   private wings = [-1, 1].map((s) => this.group(this.pivot, 0.066 * s, 0.41, 0.21));
@@ -78,6 +80,11 @@ export class PlayerModel {
     ) => {
       this.layers[slot].push(this.box(parent, accent ?? this.armor[slot], x, y, z, w, h, d));
     };
+    this.boat.name = 'oak_boat';
+    this.shell.name = 'turtle_helmet';
+    this.boat.visible = this.shell.visible = false;
+    this.buildBoat(this.boat);
+    this.buildShell(this.shell);
     this.box(this.head, skin, 0, 0.215, 0, 0.46, 0.46, 0.46);
     this.box(this.head, hair, 0, 0.4, 0, 0.48, 0.14, 0.48);
     this.box(this.head, hair, 0, 0.22, 0.185, 0.48, 0.32, 0.1);
@@ -145,21 +152,79 @@ export class PlayerModel {
     this.box(this.fpRoot, skin, 0, -0.15, 0, 0.22, 0.57, 0.23);
     this.box(this.fpRoot, shirt, 0, -0.4, 0, 0.238, 0.27, 0.26);
     plate(1, this.fpRoot, 0, -0.375, 0, 0.25, 0.31, 0.28);
-    this.sockets[0].rotation.set(-0.65, 0.47, -0.17);
     this.sockets[1].rotation.set(0.48, 0.3, -0.32);
     this.sockets[1].scale.setScalar(0.85);
     this.sockets[1].position.set(0.01, 0.11, -0.09);
   }
+  private buildBoat(g: THREE.Group) {
+    this.box(g, '#714227', 0, -0.08, 0, 1.28, 0.16, 1.98);
+    for (const s of [-1, 1]) {
+      this.box(g, '#b7854b', s * 0.64, 0.11, 0, 0.13, 0.39, 2.08);
+      this.box(g, '#edbd78', s * 0.64, 0.31, 0, 0.15, 0.05, 2.1);
+      this.box(g, '#a06634', 0, 0.12, s * 0.99, 1.2, 0.38, 0.14);
+      this.box(g, '#db9c51', 0, 0.31, s * 0.99, 1.22, 0.06, 0.16);
+      this.box(g, '#cb8e50', 0, 0.04, s * 0.59, 1.19, 0.09, 0.32);
+      const oar = this.group(g, s * 0.66, 0.35, 0);
+      oar.rotation.set(0, -s * 0.5, -s * 0.48);
+      this.box(oar, '#8c552e', s * 0.23, 0, 0, 1.04, 0.066, 0.066);
+      this.box(oar, '#d79c56', s * 0.83, 0, 0, 0.33, 0.07, 0.19);
+    }
+  }
+  private buildShell(g: THREE.Group) {
+    this.box(g, '#1b5a40', 0, 0.364, 0, 0.59, 0.078, 0.6);
+    this.box(g, '#3ea357', 0, 0.445, 0, 0.55, 0.11, 0.56);
+    this.box(g, '#297745', 0, 0.504, 0, 0.43, 0.063, 0.44);
+    for (const s of [-1, 1]) {
+      this.box(g, '#32824a', s * 0.255, 0.25, 0.07, 0.068, 0.2, 0.4);
+      this.box(g, '#9bdb65', s * 0.157, 0.429, -0.282, 0.17, 0.058, 0.024);
+      for (const z of [-1, 1])
+        this.box(g, '#63bc57', s * 0.11, 0.534, z * 0.11, 0.2, 0.033, 0.2);
+    }
+    this.box(g, '#a4e16a', 0, 0.557, 0, 0.19, 0.049, 0.21);
+  }
   setHeldItem(id: ItemId | null) {
     if (this.held === id) return;
     this.held = id;
+    if (id === 'trident' || id === 'builder_wand') this.sockets[0].rotation.set(-0.48, -0.22, -0.34);
+    else this.sockets[0].rotation.set(-0.65, 0.47, -0.17);
     for (const g of this.sockets) {
       g.clear();
       if (!id) continue;
       const item = this.items.get(id),
         color = item?.iconColor ?? '#938a9e',
         edge = '#382c44';
-      if (item?.toolKind || id === 'bow' || id === 'crossbow') {
+      if (id === 'trident') {
+        this.box(g, '#186568', 0, 0.15, 0, 0.06, 1.16, 0.06);
+        this.box(g, color, 0, 0.72, 0, 0.405, 0.07, 0.08);
+        this.box(g, '#92f8e6', 0, 0.635, 0, 0.09, 0.048, 0.09);
+        for (const s of [-1, 0, 1]) {
+          const length = s ? 0.27 : 0.36;
+          this.box(g, color, s * 0.17, 0.72 + length / 2, 0, 0.064, length, 0.067);
+          this.box(g, '#bafff7', s * 0.17, 0.74 + length, 0, 0.04, 0.07, 0.045);
+        }
+      } else if (id === 'builder_wand') {
+        this.box(g, '#905027', 0, 0.22, 0, 0.07, 0.84, 0.07);
+        for (const y of [-0.18, 0.42, 0.58]) this.box(g, color, 0, y, 0, 0.106, 0.062, 0.106);
+        this.box(g, color, 0, 0.71, 0, 0.24, 0.24, 0.11).rotation.z = Math.PI / 4;
+        this.box(g, '#30d9d6', 0, 0.71, 0, 0.154, 0.154, 0.146).rotation.z = Math.PI / 4;
+        this.box(g, '#f4fff9', -0.028, 0.747, 0, 0.049, 0.048, 0.15);
+      } else if (id === 'oak_boat' || id === 'turtle_helmet') {
+        const miniature = this.group(g, 0, 0, -0.12);
+        if (id === 'oak_boat') {
+          this.buildBoat(miniature);
+          miniature.scale.setScalar(0.19);
+        } else {
+          this.buildShell(miniature);
+          miniature.scale.setScalar(0.55);
+        }
+      } else if (id.endsWith('_potion')) {
+        this.box(g, '#c0efff', 0, 0.018, -0.08, 0.175, 0.25, 0.175);
+        this.box(g, color, 0, 0.01, -0.08, 0.24, 0.173, 0.24);
+        this.box(g, '#e4faff', -0.062, 0.048, -0.08, 0.036, 0.063, 0.244);
+        this.box(g, '#8fc6d9', 0, 0.18, -0.08, 0.09, 0.095, 0.09);
+        this.box(g, '#e0ffff', 0, 0.216, -0.08, 0.134, 0.036, 0.134);
+        this.box(g, '#ac6636', 0, 0.251, -0.08, 0.09, 0.049, 0.09);
+      } else if (item?.toolKind || id === 'bow' || id === 'crossbow') {
         this.box(g, '#764728', 0, 0.045, 0, 0.062, 0.43, 0.067);
         this.box(g, edge, 0, -0.16, 0, 0.088, 0.08, 0.089);
         if (item?.toolKind === 'sword') {
@@ -198,7 +263,11 @@ export class PlayerModel {
     this.attack = 0.25;
   }
   update(dt: number, p: PlayerState, held: ItemId | null = this.held) {
+    this.boat.visible = !!p.inBoat;
+    this.shell.visible = p.equipment.helmet === 'turtle_helmet';
     this.setHeldItem(held);
+    const showHeld = !!held && !(p.inBoat && held === 'oak_boat');
+    for (const socket of this.sockets) socket.visible = showHeld;
     this.time += dt;
     const speed = Math.hypot(p.vx, p.vz);
     this.phase += speed * dt * 2.45;
@@ -214,12 +283,12 @@ export class PlayerModel {
     this.head.rotation.x = p.isGliding ? 1.22 : p.pitch * 0.85;
     this.slots.forEach((slot, i) => {
       const id = p.equipment[slot];
-      for (const m of this.layers[i]) m.visible = !!id && id !== 'elytra';
+      for (const m of this.layers[i]) m.visible = !!id && id !== 'elytra' && id !== 'turtle_helmet';
       this.armor[i].color.set(id ? (this.items.get(id)?.iconColor ?? '#6f627d') : '#ffffff');
       this.armor[i].emissive.copy(this.armor[i].color).multiplyScalar(id === 'golden_helmet' ? 0.34 : 0.095);
     });
     this.arms[0].rotation.x = p.isGliding ? -0.45 : walk;
-    this.arms[1].rotation.x = (p.isGliding ? -0.45 : -walk) + (held ? 0.22 : 0) + swing * 1.5;
+    this.arms[1].rotation.x = (p.isGliding ? -0.45 : -walk) + (showHeld ? 0.22 : 0) + swing * 1.5;
     this.legs[0].rotation.x = -walk;
     this.legs[1].rotation.x = walk;
     this.wings.forEach((wing, i) => {

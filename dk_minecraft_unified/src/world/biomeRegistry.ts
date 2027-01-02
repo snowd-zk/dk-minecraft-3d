@@ -1,5 +1,5 @@
 import type { BiomeDefinition, BiomeId, DimensionDefinition, DimensionId, Vec3 } from '../core/contracts';
-import { NETHER_LAVA_LEVEL, SEA_LEVEL } from '../core/contracts';
+import { CHUNK_SIZE, NETHER_LAVA_LEVEL, SEA_LEVEL } from '../core/contracts';
 import { ValueNoise2D } from '../core/noise';
 import type { BlockRegistry, ItemRegistry } from '../core/registries';
 import type { TextureAtlasBuilder } from '../textures/atlasBuilder';
@@ -59,6 +59,18 @@ export class BiomeRegistry {
   }
   listByDimension(dim: DimensionId) {
     return this.group(dim).slice();
+  }
+  // Fixed decorations can span several climate cells. Preserve the original
+  // seed-based terrain under edits and use the finished site for gameplay.
+  localBiomeAt(dim: DimensionId, x: number, z: number, seed: number): BiomeDefinition {
+    const cx = Math.floor(x / CHUNK_SIZE), cz = Math.floor(z / CHUNK_SIZE);
+    for (const biome of this.group(dim)) {
+      const { landmarkCoord: site, landmarkChunkRadius: radius } = biome;
+      if (!site || radius === undefined) continue;
+      if (Math.abs(cx - Math.floor(site.x / CHUNK_SIZE)) <= radius &&
+          Math.abs(cz - Math.floor(site.z / CHUNK_SIZE)) <= radius) return biome;
+    }
+    return this.pickBiomeAt(dim, x, z, seed);
   }
   pickBiomeAt(dim: DimensionId, x: number, z: number, seed: number): BiomeDefinition {
     const list = this.group(dim);

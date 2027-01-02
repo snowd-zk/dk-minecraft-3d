@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { Vec3, BiomeAtmosphere } from '../core/contracts';
+import type { Vec3, BiomeAtmosphere, WeatherKind } from '../core/contracts';
 type P = {
   pos: THREE.Vector3;
   velocity: THREE.Vector3;
@@ -9,6 +9,7 @@ type P = {
   life: number;
   total: number;
   drift: number;
+  effect?: 'rain' | 'snow' | 'bolt';
 };
 const ambient = {
   spores_crimson: ['#f2647b', 0.28],
@@ -17,7 +18,8 @@ const ambient = {
   end_dust: ['#de94ff', 0.18],
   fireflies: ['#fcff72', 0.09],
   petals: ['#ffadc6', -0.75],
-  snow: ['#edfaff', -1.35]
+  snow: ['#edfaff', -1.35],
+  bubbles: ['#90f6ff', 1.15]
 } as const;
 const rnd = () => Math.random() - 0.5;
 export class ParticleSystem {
@@ -26,6 +28,7 @@ export class ParticleSystem {
   private transform = new THREE.Object3D();
   private time = 0;
   private credit = 0;
+  private weatherCredit = 0;
   constructor(
     scene?: THREE.Object3D,
     readonly capacity = 1200
@@ -45,7 +48,8 @@ export class ParticleSystem {
     size: number,
     life: number,
     gravity = 0,
-    drift = 0
+    drift = 0,
+    effect?: P['effect']
   ) {
     if (this.particles.length >= this.capacity) this.particles.shift();
     this.particles.push({
@@ -56,7 +60,8 @@ export class ParticleSystem {
       life,
       total: life,
       gravity,
-      drift
+      drift,
+      effect
     });
   }
   private burst(
@@ -82,6 +87,64 @@ export class ParticleSystem {
   }
   spawnBlockDebris(p: Vec3, color: string, count = 14) {
     this.burst(p, color, count, 5, 11, 0.075, 0.62);
+  }
+  spawnWaterSplash(p: Vec3) {
+    this.burst(p, '#4fbdf7', 14, 4, 9, 0.07, 0.56);
+    this.burst(p, '#cffaff', 9, 5, 10, 0.045, 0.45);
+  }
+  spawnBubbles(p: Vec3) {
+    for (let i = 0; i < 9; i++)
+      this.emit(
+        p,
+        i % 3 ? '#70dfef' : '#dbffff',
+        rnd(),
+        0.7 + Math.random(),
+        rnd(),
+        0.035 + Math.random() * 0.05,
+        0.6 + Math.random(),
+        -0.3,
+        0.35
+      );
+  }
+  spawnInkCloud(p: Vec3) {
+    this.burst(p, '#12132c', 36, 1.6, 0.36, 0.32, 2.1);
+    this.burst(p, '#30294c', 16, 2.5, 0.5, 0.19, 1.45);
+  }
+  spawnLightningBolt(p: Vec3) {
+    let x = p.x,
+      z = p.z;
+    for (let i = 0; i < 42; i++) {
+      this.emit(
+        { x, y: p.y + i * 0.55, z },
+        i % 4 ? '#f6ffff' : '#b6ccff',
+        0,
+        0,
+        0,
+        0.23,
+        0.21,
+        0,
+        0,
+        'bolt'
+      );
+      if (i % 4 === 3) {
+        const dx = rnd() * 1.6;
+        for (let j = 1; j <= 4; j++)
+          this.emit(
+            { x: x + (dx * j) / 4, y: p.y + i * 0.55, z },
+            '#d9eaff',
+            0,
+            0,
+            0,
+            0.21,
+            0.21,
+            0,
+            0,
+            'bolt'
+          );
+        x += dx;
+        z += rnd() * 0.28;
+      }
+    }
   }
   spawnEmbers(p: Vec3) {
     for (const color of ['#ff7711', '#ffdf47'])
@@ -165,10 +228,32 @@ export class ParticleSystem {
         1
       );
   }
-  update(dt: number, player?: Vec3, atmosphere?: BiomeAtmosphere) {
+  update(dt: number, player?: Vec3, atmosphere?: BiomeAtmosphere, weather: WeatherKind = 'clear') {
     this.time += dt;
     const style = atmosphere?.particleStyle;
-    if (player && style && style !== 'none') {
+    const precipitation = weather === 'storm' ? 'rain' : weather;
+    if (player && precipitation !== 'clear') {
+      const snow = precipitation === 'snow';
+      this.weatherCredit += Math.min(dt, 0.2) * (snow ? 110 : weather === 'storm' ? 650 : 370);
+      while (this.weatherCredit >= 1) {
+        this.weatherCredit--;
+        const height = 2 + Math.random() * 10;
+        const speed = snow ? 1.8 + Math.random() : 17 + Math.random() * 6;
+        this.emit(
+          { x: player.x + rnd() * 22, y: player.y + height, z: player.z + rnd() * 22 },
+          snow ? '#ffffff' : '#98c9ff',
+          snow ? rnd() : 1.7,
+          -speed,
+          0,
+          snow ? 0.07 + Math.random() * 0.04 : 0.023,
+          (height + 2) / speed,
+          0,
+          snow ? 0.65 : 0,
+          precipitation
+        );
+      }
+    }
+    if (player && style && style !== 'none' && !(style === 'snow' && precipitation === 'snow')) {
       const [color, up] = ambient[style];
       this.credit += Math.min(dt, 0.2) * (style === 'snow' ? 64 : 21);
       while (this.credit >= 1) {
@@ -192,15 +277,25 @@ export class ParticleSystem {
     }
     let count = 0;
     for (const p of this.particles) {
-      p.life -= dt;
+      if ((p.effect === 'rain' || p.effect === 'snow') && p.effect !== precipitation) continue;
+      // Precipitation is created during this update, even after a long frame.
+      const step =
+        p.life === p.total && (p.effect === 'rain' || p.effect === 'snow') ? Math.min(dt, 0.1) : dt;
+      p.life -= step;
       if (p.life <= 0) continue;
-      p.velocity.y -= p.gravity * dt;
-      p.pos.addScaledVector(p.velocity, dt);
-      p.pos.x += Math.sin(this.time * 2 + p.pos.z) * p.drift * dt;
+      p.velocity.y -= p.gravity * step;
+      p.pos.addScaledVector(p.velocity, step);
+      p.pos.x += Math.sin(this.time * 2 + p.pos.z) * p.drift * step;
       const obj = this.transform;
       obj.position.copy(p.pos);
-      obj.rotation.set(p.life * 3, p.pos.x, p.life * 2);
-      obj.scale.setScalar(p.size * Math.min(1, (3 * p.life) / p.total));
+      const size = p.size * Math.min(1, (3 * p.life) / p.total);
+      if (p.effect === 'rain' || p.effect === 'bolt') {
+        obj.rotation.set(0, 0, p.effect === 'rain' ? 0.09 : 0);
+        obj.scale.set(size, p.effect === 'rain' ? size * 21 : 0.62, size);
+      } else {
+        obj.rotation.set(p.life * 3, p.pos.x, p.life * 2);
+        obj.scale.setScalar(size);
+      }
       obj.updateMatrix();
       this.mesh.setMatrixAt(count, obj.matrix);
       this.mesh.setColorAt(count, p.color);

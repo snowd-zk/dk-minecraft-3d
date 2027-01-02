@@ -1,11 +1,21 @@
 import * as THREE from 'three';
-import type { ItemId, Vec3 } from '../core/contracts';
+import type { ItemId, Vec3, WeatherKind, PlayerState } from '../core/contracts';
 import { raycastVoxel } from '../engine/raycaster';
 import type { ConsumeItem, HitSphere, MobEntity, MobUpdateContext } from './mobTypes';
 import { Enderman } from './mobs/enderman';
 import { above, box, distance, disposeObject, safeLanding, vector, visible } from './shared';
 
-type ProjectileKind = 'arrow' | 'breath' | 'ender_pearl';
+type RangedKind = Parameters<MobUpdateContext['shoot']>[0];
+type ProjectileKind = RangedKind | 'ender_pearl' | 'trident';
+const gravity: Record<ProjectileKind, number> = {
+  arrow: 6,
+  breath: 0,
+  ender_pearl: 14,
+  trident: 3,
+  snowball: 8,
+  fireball: 0
+};
+const snowWeak = new Set(['magma_cube', 'enderman', 'ghast']);
 interface Projectile {
   kind: ProjectileKind;
   mesh: THREE.Group;
@@ -13,6 +23,7 @@ interface Projectile {
   damage: number;
   source: string;
   life: number;
+  trident?: { storm: boolean; hit: Set<MobEntity>; outbound: number };
 }
 interface Cloud {
   pos: Vec3;
@@ -61,13 +72,15 @@ function trace(
   ctx: MobUpdateContext,
   ray: THREE.Ray,
   reach: number,
-  melee?: { eye: Vec3; dir: Vec3; pad: number; camera: boolean }
+  melee?: { eye: Vec3; dir: Vec3; pad: number; camera: boolean },
+  eligible?: (m: MobEntity) => boolean
 ) {
   if (!ray.direction.lengthSq()) return;
   const range = reach + (melee ? distance(melee.eye, ray.origin) : 0);
   const wall = raycastVoxel(ctx.world, ctx.blocks, ray.origin, ray.direction, range, { solidOnly: !!melee });
   let best: { mob: MobEntity; distance: number; padded: boolean } | undefined;
   for (const m of ctx.getMobsInRadius(ray.origin, range + 10)) {
+    if (eligible && !eligible(m)) continue;
     let exact = Infinity,
       padded = Infinity;
     for (const s of spheres(m)) {
@@ -218,7 +231,7 @@ export class CombatSystem {
     }
     if (sword && hits.size) this.lastSweep = { time: ctx.time, targets: hits };
     for (const m of hits) m.onHit({ ...ctx, damage, source: 'player' });
-    return hits.size;
+    return hits.size + Number(this.deflectFireball(origin, direction));
   }
   tryInteractMob(
     origin: Vec3,
@@ -232,12 +245,72 @@ export class CombatSystem {
     const target = this.resolveTarget(origin, dir, 4.5, options?.targetMob, options?.cameraRay);
     return target?.onInteract?.({ ...ctx, heldItemId, consumeItem }) ?? false;
   }
+  deflectFireball(origin: Vec3, dir: Vec3) {
+    const ctx = this.context();
+    const forward = vector(dir).normalize();
+    let nearest: Projectile | undefined;
+    let range = 4.5;
+    for (const shot of this.shots) {
+      if (shot.kind !== 'fireball' || shot.source === 'player') continue;
+      const delta = shot.mesh.position.clone().sub(origin);
+      if (
+        delta.length() > range ||
+        delta.dot(forward) <= 0 ||
+        delta.dot(shot.velocity) >= 0 ||
+        !visible(ctx, origin, shot.mesh.position)
+      )
+        continue;
+      nearest = shot;
+      range = delta.length();
+    }
+    if (!nearest) return false;
+    nearest.source = 'player';
+    nearest.damage = 30;
+    nearest.velocity.copy(forward).multiplyScalar(24);
+    nearest.life = 5;
+    ctx.particles.spawnHitSparks(nearest.mesh.position);
+    ctx.eventBus.emit('ghast:deflected', above(nearest.mesh.position, 0));
+    ctx.eventBus.emit('sound:play', { kind: 'fireball' });
+    return true;
+  }
+  throwTrident(origin: Vec3, dir: Vec3, weather: WeatherKind = 'clear') {
+    return this.launch('trident', origin, vector(dir).normalize().multiplyScalar(32), 9, 'player', weather);
+  }
+  throwSnowball(origin: Vec3, dir: Vec3) {
+    return this.launch('snowball', origin, vector(dir).normalize().multiplyScalar(23), 1, 'player');
+  }
+  riptideDash(player: PlayerState, dir: Vec3, weather: WeatherKind = 'clear') {
+    if (!player.inWater && weather !== 'rain' && weather !== 'storm') return false;
+    const ctx = this.context(),
+      v = vector(dir).normalize();
+    if (!v.lengthSq() || player.dimension !== ctx.world.dimension) return false;
+    player.vx = v.x * 36;
+    player.vy = v.y * 28 + 4;
+    player.vz = v.z * 36;
+    player.onGround = false;
+    const start = above(player, 0.9);
+    const ray = new THREE.Ray(vector(start), v);
+    const reach = raycastVoxel(ctx.world, ctx.blocks, start, v, 4.5, { solidOnly: true }).distance;
+    for (const m of ctx.getMobsInRadius(start, 10)) {
+      if (
+        spheres(m).some(
+          (s) => !behind(start, v, s) && entry(ray, s, s.radius + 0.7) <= reach && visible(ctx, start, s)
+        )
+      )
+        m.onHit({ ...ctx, damage: 9, source: 'player' });
+    }
+    ctx.particles.spawnWaterSplash(start);
+    ctx.eventBus.emit('trident:riptide', above(player, 0));
+    ctx.eventBus.emit('sound:play', { kind: 'trident_riptide' });
+    return true;
+  }
   private launch(
     kind: ProjectileKind,
     origin: Vec3,
     velocity: THREE.Vector3,
     damage: number,
-    source: string
+    source: string,
+    weather: WeatherKind = 'clear'
   ) {
     if (!velocity.lengthSq()) return false;
     const mesh = new THREE.Group();
@@ -248,6 +321,18 @@ export class CombatSystem {
       box(mesh, 0xced2d2, 0.095, 0.095, 0.14, 0, 0, 0.37);
       box(mesh, 0xfaf4e1, 0.15, 0.05, 0.17, 0, 0, -0.33);
       this.context().eventBus.emit('sound:play', { kind: 'bow' });
+    } else if (kind === 'trident') {
+      box(mesh, 0x207989, 0.075, 0.075, 1.6);
+      box(mesh, 0x41dacb, 0.54, 0.09, 0.1, 0, 0, 0.67);
+      for (const i of [-1, 0, 1])
+        box(mesh, 0x81fff7, 0.064, 0.064, i ? 0.45 : 0.65, i * 0.24, 0, 0.89, 0x167475);
+      this.context().eventBus.emit('sound:play', { kind: 'trident_throw' });
+    } else if (kind === 'snowball') {
+      box(mesh, 0xe6faff, 0.22, 0.22, 0.22);
+    } else if (kind === 'fireball') {
+      box(mesh, 0xff8724, 0.55, 0.55, 0.55, 0, 0, 0, 0xee4a09);
+      box(mesh, 0xffda48, 0.46, 0.46, 0.64, 0, 0, 0, 0xf59118).rotation.x = Math.PI / 4;
+      this.context().eventBus.emit('sound:play', { kind: 'fireball' });
     } else {
       const pearl = kind === 'ender_pearl';
       const size = pearl ? 0.24 : 0.52;
@@ -255,7 +340,11 @@ export class CombatSystem {
     }
     mesh.lookAt(vector(origin).add(velocity));
     this.scene?.add(mesh);
-    this.shots.add({ kind, mesh, velocity, damage, source, life: 8 });
+    const trident =
+      kind === 'trident'
+        ? { storm: weather === 'storm', hit: new Set<MobEntity>(), outbound: 1.6 }
+        : undefined;
+    this.shots.add({ kind, mesh, velocity, damage, source, life: 8, trident });
     return true;
   }
   fireArrow(origin: Vec3, dir: Vec3, damage?: number) {
@@ -267,25 +356,61 @@ export class CombatSystem {
   throwEnderPearl(origin: Vec3, dir: Vec3) {
     return this.launch('ender_pearl', origin, vector(dir).normalize().multiplyScalar(20), 0, 'player');
   }
-  shoot(kind: 'arrow' | 'breath', origin: Vec3, target: Vec3, damage: number, source: string) {
+  shoot(kind: RangedKind, origin: Vec3, target: Vec3, damage: number, source: string) {
     const v = vector(target).sub(origin);
-    if (kind === 'arrow') v.y += 3 * (v.length() / 22) ** 2;
-    return this.launch(
-      kind,
-      origin,
-      v.normalize().multiplyScalar(kind === 'arrow' ? 22 : 14),
-      damage,
-      source
-    );
+    const speed = { arrow: 22, breath: 14, fireball: 10, snowball: 23 }[kind];
+    v.y += (gravity[kind] / 2) * (v.length() / speed) ** 2;
+    return this.launch(kind, origin, v.normalize().multiplyScalar(speed), damage, source);
   }
   private step(ctx: MobUpdateContext, shot: Projectile, dt: number) {
     const { kind, mesh, velocity, source, damage } = shot;
     const p = mesh.position;
-    velocity.y -= dt * (kind === 'arrow' ? 6 : kind === 'breath' ? 0 : 14);
+    if (shot.trident && shot.trident.outbound <= 0) {
+      // Loyalty flies back through terrain without a second damage pass.
+      const hand = vector(above(ctx.player, 1.25));
+      if (p.distanceTo(hand) <= dt * 38 + 0.3) return true;
+      mesh.lookAt(hand);
+      p.addScaledVector(hand.sub(p).normalize(), dt * 38);
+      return false;
+    }
+    velocity.y -= dt * gravity[kind];
     const ray = new THREE.Ray(p, velocity.clone().normalize());
     const len = velocity.length() * dt;
     const hit = raycastVoxel(ctx.world, ctx.blocks, p, ray.direction, len);
-    if (source === 'player' && kind === 'arrow') {
+    if (shot.trident) {
+      const t = shot.trident;
+      t.outbound -= dt;
+      // Keep a short piercing window after the first hit, counting each victim once.
+      for (;;) {
+        const victim = trace(ctx, ray, len, undefined, (m) => !t.hit.has(m))?.mob;
+        if (!victim) break;
+        t.hit.add(victim);
+        if (t.storm) {
+          ctx.particles.spawnLightningBolt(victim);
+          ctx.eventBus.emit('sound:play', { kind: 'thunder' });
+        }
+        victim.onHit({ ...ctx, damage: damage + (t.storm ? 6 : 0), source: 'player' });
+        t.outbound = Math.min(t.outbound, 0.18);
+      }
+      p.addScaledVector(ray.direction, hit.distance);
+      mesh.lookAt(p.clone().add(velocity));
+      if (hit.hit) {
+        ctx.particles.spawnHitSparks(p);
+        t.outbound = 0;
+      }
+      return false;
+    }
+    if (kind === 'snowball' || (kind === 'fireball' && source === 'player')) {
+      const target = trace(ctx, ray, len, undefined, (m) => source === 'player' || ctx.isHostile(m.type));
+      if (target) {
+        const m = target.mob;
+        hit.hit = true;
+        hit.distance = target.distance;
+        const bonus = kind === 'snowball' && snowWeak.has(m.type) ? 3 : 0;
+        m.onHit({ ...ctx, damage: damage + bonus, source: source === 'player' ? 'player' : 'environment' });
+        if (kind === 'snowball' && m.alive) m.knockback?.(ray.direction);
+      }
+    } else if (source === 'player' && kind === 'arrow') {
       const m = trace(ctx, ray, len)?.mob;
       if (m && !(m instanceof Enderman && m.dodgeArrow(ctx))) {
         m.onHit({ ...ctx, damage, source: 'arrow' });
@@ -305,11 +430,24 @@ export class CombatSystem {
     }
     p.addScaledVector(ray.direction, hit.distance);
     if (!hit.hit) {
+      if (kind === 'fireball') ctx.particles.spawnEmbers(p);
       if (kind === 'arrow') mesh.lookAt(p.clone().add(velocity));
       else mesh.rotation.y += dt * 6;
       return false;
     }
-    if (kind === 'ender_pearl') {
+    if (kind === 'fireball') {
+      ctx.particles.spawnExplosion(p);
+      ctx.eventBus.emit('sound:play', { kind: 'explosion' });
+      const chest = above(ctx.player, 1);
+      if (
+        source !== 'player' &&
+        distance(chest, p) <= 3 &&
+        visible(ctx, p.clone().addScaledVector(ray.direction, -0.01), chest)
+      )
+        ctx.damagePlayer(damage, source);
+    } else if (kind === 'snowball') {
+      ctx.particles.spawnBlockDebris(p, '#e0f9ff', 6);
+    } else if (kind === 'ender_pearl') {
       const landing = safeLanding(ctx, {
         x: p.x + hit.nx * 0.05,
         y: p.y + hit.ny * 0.05,

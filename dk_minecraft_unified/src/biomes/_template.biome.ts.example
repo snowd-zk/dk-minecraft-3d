@@ -1,19 +1,19 @@
-// 이 파일을 src/biomes/overworld/cherry_grove.biome.ts로 복사한다.
+// 이 파일을 src/biomes/overworld/peach_grove.biome.ts로 복사한다.
 // 다른 이름을 쓰면 파일명과 id를 맞춘다. 커스텀 키에도 고유한 접두사를 쓴다.
 import type { BiomeDefinition } from '../../core/contracts';
 import { decorateFixed } from '../dimensions';
 
 const biome: BiomeDefinition = {
-  id: 'cherry_grove',
-  name: '벚꽃 숲',
-  englishName: 'Cherry Grove',
+  id: 'peach_grove',
+  name: '복숭아꽃 숲',
+  englishName: 'Peach Grove',
   dimension: 'overworld',
-  description: '벚꽃 잎이 흩날리는 언덕에서 꽃잎을 모은다.',
+  description: '복숭아꽃 잎이 흩날리는 언덕에서 꽃잎을 모은다.',
   previewColor: '#ec95ad',
 
   // 좌표를 고정하지 않으면 레지스트리가 같은 기후의 지면을 찾는다.
   // landmarkCoord를 쓰면 해당 위치의 지면과 머리 위 공간을 직접 확보한다.
-  climate: { temperature: 0.1, humidity: 0.55, continentalness: 0.42, weight: 1 },
+  climate: { temperature: 0.46, humidity: 0.46, continentalness: -0.1, weight: 1 },
   atmosphere: {
     skyColor: '#93cfff',
     fogColor: '#ffe4ed',
@@ -31,7 +31,7 @@ const biome: BiomeDefinition = {
   // 타일은 16×16 픽셀이다. 전달받은 난수 함수로 무늬를 그린다.
   customTiles: [
     {
-      key: 'cherry_blossom_tile',
+      key: 'peach_blossom_tile',
       baseColor: '#eb91aa',
       paint(ctx, size, rng) {
         ctx.fillStyle = '#eb91aa';
@@ -46,8 +46,8 @@ const biome: BiomeDefinition = {
   // 숫자 ID와 설치용 아이템은 레지스트리가 만든다.
   customBlocks: [
     {
-      key: 'cherry_blossom_block',
-      name: '벚꽃 잎 블록',
+      key: 'peach_blossom_block',
+      name: '복숭아꽃 잎 블록',
       material: 'leaves',
       shape: 'cube',
       solid: true,
@@ -55,18 +55,18 @@ const biome: BiomeDefinition = {
       hardness: 0.3,
       lightEmission: 0,
       mapColor: '#eb91aa',
-      faces: { top: 'cherry_blossom_tile', side: 'cherry_blossom_tile', bottom: 'cherry_blossom_tile' },
-      dropItem: 'cherry_petal',
-      shearDropItem: 'cherry_blossom_block'
+      faces: { top: 'peach_blossom_tile', side: 'peach_blossom_tile', bottom: 'peach_blossom_tile' },
+      dropItem: 'peach_petal',
+      shearDropItem: 'peach_blossom_block'
     }
   ],
   customItems: [
     {
-      id: 'cherry_petal',
-      name: '벚꽃잎',
+      id: 'peach_petal',
+      name: '복숭아꽃잎',
       category: 'material',
       maxStack: 64,
-      iconTile: 'cherry_blossom_tile'
+      iconTile: 'peach_blossom_tile'
     }
   ],
 
@@ -95,10 +95,10 @@ const biome: BiomeDefinition = {
     for (let i = -2; i <= 2; i++)
       for (let j = -2; j <= 2; j++) {
         if (i * i + j * j > 6) continue;
-        ctx.fillBox(x + i, crown - 1, z + j, x + i, crown, z + j, 'cherry_blossom_block');
+        ctx.fillBox(x + i, crown - 1, z + j, x + i, crown, z + j, 'peach_blossom_block');
       }
     ctx.fillBox(x, y + 1, z, x, crown - 1, z, 'oak_log');
-    ctx.addMarker({ type: 'cherry_tree', x, y: y + 1, z });
+    ctx.addMarker({ type: 'peach_tree', x, y: y + 1, z });
   },
 
   // MobRegistry에 등록한 몹의 ID를 사용한다.

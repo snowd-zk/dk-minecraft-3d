@@ -1,8 +1,14 @@
 import type { GameContent, GameApp } from '../game/gameApp';
-import type { InventoryStack, GameEventMap } from '../core/contracts';
+import type { InventoryStack, GameEventMap, PlayPreset } from '../core/contracts';
 export type Modal = GameEventMap['ui:open_modal'];
+export const playPresets: { id: PlayPreset; icon: string; name: string; detail: string }[] = [
+  { id: 'survival', icon: '⛏️', name: '생존 모드', detail: '채집·제작·몬스터 전투' },
+  { id: 'ocean', icon: '🔱', name: '바다 탐험', detail: '해저 신전·삼지창·보트' },
+  { id: 'builder', icon: '🧱', name: '건축 모드', detail: '무한 블록·브러시·설계도' },
+  { id: 'boss_rush', icon: '🐉', name: '보스 도전', detail: '네더·엔드 전투 장비 지급' }
+];
 export const modes = { survival: '서바이벌', creative: '크리에이티브' };
-export const difficulties = { peaceful: '평화로움', easy: '쉬움', normal: '보통' };
+export const difficulties = { peaceful: '평화로움', easy: '쉬움', normal: '보통', hard: '어려움' };
 export const cameras = { third_back: '뒤에서 보기', first_person: '1인칭', third_front: '앞에서 보기' };
 export const escapeText = (value: string) =>
   value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');

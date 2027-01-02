@@ -1,9 +1,17 @@
-import type { Difficulty, GameMode, InventoryStack, ArmorSlot, CraftingRecipe } from '../core/contracts';
+import type {
+  Difficulty,
+  GameMode,
+  InventoryStack,
+  ArmorSlot,
+  CraftingRecipe,
+  WeatherKind
+} from '../core/contracts';
 import { renderGuide } from './guide';
 import { armorSlots, type GameApp } from '../game/gameApp';
 import {
   type Modal,
   explorer,
+  playPresets,
   options,
   cameras,
   modes,
@@ -43,6 +51,7 @@ const category = {
 };
 const professions = { farmer: '농부', shepherd: '양치기', carpenter: '목수', weaponsmith: '무기 제작자' };
 const times = { dawn: '새벽', noon: '정오', sunset: '노을', midnight: '밤' };
+const weathers: Record<WeatherKind, string> = { clear: '맑음', rain: '비', snow: '눈', storm: '뇌우' };
 const btn = (act: string, text: string, cls = '', disabled = false) =>
   `<button data-act="${esc(act)}" class="${cls}" ${disabled ? 'disabled' : ''}>${text}</button>`;
 type Host = {
@@ -59,6 +68,7 @@ export class Modals {
   private fromTable = false;
   private selected = -1;
   private tab = '';
+  private filter = 'all';
   private cat: CraftingRecipe['category'] = 'basic';
   private grid: (string | null)[][] = [];
   private search = '';
@@ -110,7 +120,8 @@ export class Modals {
   open(m: Modal) {
     this.current = m;
     this.fromTable = false;
-    this.tab = m.modal === 'guide' ? 'story' : m.modal === 'biomes' ? this.g.player.dimension : 'bag';
+    this.tab = m.modal === 'guide' ? 'story' : m.modal === 'biomes' ? 'all' : 'bag';
+    this.filter = 'all';
     this.selected = -1;
     this.search = '';
     const n = m.modal === 'crafting' ? 3 : 2;
@@ -172,7 +183,7 @@ export class Modals {
     paint(box, this.g.content);
   }
   private guide() {
-    return (this.fromTable ? btn('back-table', '작업대로 돌아가기') : '') + renderGuide(this.g, this.tab);
+    return (this.fromTable ? btn('back-table', '작업대로 돌아가기') : '') + renderGuide(this.g, this.tab, this.filter);
   }
   private crafting() {
     const g = this.g;
@@ -231,10 +242,11 @@ export class Modals {
   private biomes() {
     const c = this.g.content,
       all = explorer(c);
-    return `<div class="tabs">${all.map((d) => btn('tab:' + d.id, esc(d.name), d.id === this.tab ? 'active' : '')).join('')}</div>
+    return `<div class="tabs">${btn('tab:all', '전체', this.tab === 'all' ? 'active' : '')}${all.map((d) => btn('tab:' + d.id, esc(d.name), d.id === this.tab ? 'active' : '')).join('')}</div>
    <div class="cards">${all
-     .find((d) => d.id === this.tab)!
-     .biomes.map(
+     .filter((d) => this.tab === 'all' || d.id === this.tab)
+     .flatMap((d) => d.biomes)
+     .map(
        (b) =>
          `<article><div class="swatch" style="--land:${esc(b.previewColor)};--sky:${esc(b.atmosphere.skyColor)}"></div><h3>${esc(b.name)} <small>${esc(b.englishName)}</small></h3><p>${esc(b.description)}</p><p>몹　${[...new Set(b.spawns.map((r) => esc(c.registry.get(r.mobType)?.name ?? r.mobType)))].join(' · ') || '없음'}</p>${btn('warp:' + b.id, '바이옴으로 워프', 'primary')}</article>`
      )
@@ -243,12 +255,18 @@ export class Modals {
   }
   private settings() {
     const p = this.g.player;
-    return `<div class="settings"><div class="pair"><label>게임 모드<select id="modeSetting">${options(modes, p.gameMode)}</select></label><label>난이도<select id="difficultySetting">${options(difficulties, p.difficulty)}</select></label></div>
+    const preset = playPresets.find(({ id }) => id === p.playPreset) ?? playPresets[0];
+    return `<div class="settings"><h3>플레이 모드 · ${preset.icon} ${preset.name}</h3><div class="pair"><label>게임 모드<select id="modeSetting">${options(modes, p.gameMode)}</select></label><label>난이도<select id="difficultySetting">${options(difficulties, p.difficulty)}</select></label></div>
    <div class="pair">${btn('camera', '시점 · ' + cameras[p.cameraMode])}${btn('touch', '터치 조작 ' + (this.host.touch ? 'ON' : 'OFF'))}</div>
    <div class="pair"><label>렌더 거리　<output>${this.g.distance}</output>청크<input id="distance" type="range" min="2" max="6" value="${this.g.distance}"></label><label>효과음 볼륨<input id="volume" type="range" min="0" max="1" step=".05" value="${this.host.volume}"></label></div>
-   <div class="tabs">${Object.entries(times)
+   <button data-act="keep" aria-pressed="${p.keepInventory}" class="${p.keepInventory ? 'active' : ''}">사망 시 아이템 보존 · ${p.keepInventory ? '켜짐' : '꺼짐'}</button>
+   <h3>시간</h3><div class="tabs">${Object.entries(times)
      .map(([k, v]) => btn('time:' + k, v))
      .join('')}</div>
+   <h3>날씨</h3><div class="tabs">${Object.entries(weathers)
+     .map(([k, v]) => btn('weather:' + k, v, k === this.g.weather.weather ? 'active' : ''))
+     .join('')}</div>
+   <p>네더, 엔드, 사막에는 비와 눈이 내리지 않는다. 추운 바이옴에서는 비 대신 눈이 내린다.</p>
    <p>WASD 이동 · Shift 웅크리기 또는 하강 · Space 점프 · 공중에서 다시 눌러 활공 · 크리에이티브에서 두 번 눌러 비행 · F 로켓 · Q 던지기 · 1~9 또는 휠로 선택</p>
    <p>왼쪽 버튼으로 공격하거나 길게 눌러 채굴한다. 오른쪽 버튼으로 사용한다. 터치 화면에서는 오른쪽을 밀어 시점을 돌린다.</p>
    ${btn('close', '계속하기', 'primary')}<div class="actions">${btn('save', '지금 저장')}${btn('title', '타이틀로 돌아가기')}${btn('launcher', '통합 런처로 돌아가기')}</div></div>`;
@@ -286,11 +304,21 @@ export class Modals {
         return this.render(true);
       case 'tab':
         this.tab = k;
-        if (this.current?.modal === 'guide') return this.render(true);
+        if (this.current?.modal === 'guide' || this.current?.modal === 'biomes') return this.render(true);
         this.selected = -1;
         break;
       case 'cat':
         this.cat = k as keyof typeof category;
+        break;
+      case 'achievement':
+        this.filter = k;
+        break;
+      case 'weather':
+        g.weather.setWeather(k as WeatherKind);
+        g.toast('날씨 · ' + weathers[k as WeatherKind]);
+        break;
+      case 'keep':
+        g.player.keepInventory = !g.player.keepInventory;
         break;
       case 'warp':
         this.host.close();

@@ -1,11 +1,11 @@
 import './ui/styles.css';
 import * as THREE from 'three';
-import { GameApp, GameContent, type StartOptions } from './game/gameApp';
+import { GameApp, GameContent, presetDefaults, type StartOptions } from './game/gameApp';
 import { SceneManager } from './engine/sceneManager';
 import { SoundEngine } from './audio/soundEngine';
 import { WorldStorage } from './persistence/worldStorage';
-import type { WorldSaveSnapshot, GameMode, Difficulty, CameraMode } from './core/contracts';
-import { Hud, showTitle } from './ui/hud';
+import type { WorldSaveSnapshot, GameMode, Difficulty, CameraMode, WeatherKind } from './core/contracts';
+import { Hud, showTitle, type NoticeTone } from './ui/hud';
 import { Modals } from './ui/modals';
 import { Controls } from './ui/controls';
 import { explorer, type Modal } from './ui/common';
@@ -86,19 +86,29 @@ class Client {
     this.game.dispose();
     this.game = new GameApp(this.content, initial, this.storage, undefined, this.view, true);
     this.hud.root.hidden = true;
-    el('messages').replaceChildren();
+    this.hud.clearNotices();
     await this.loadTitle();
   }
   start(o: StartOptions, save?: WorldSaveSnapshot) {
     if (this.playing) return;
     this.audio.unlock();
     this.game.dispose();
-    const g = (this.game = new GameApp(this.content, o, this.storage, save, this.view));
+    // Landing already unlocks achievements. Hold those notices until the control tip has been read.
+    const held: (() => void)[] = [];
+    let landed = false;
+    const notice = (text: string, tone?: NoticeTone) => {
+      const show = () => this.hud.notify(text, tone);
+      if (landed) show();
+      else held.push(show);
+    };
+    const g = (this.game = new GameApp(this.content, o, this.storage, save, this.view, false, (bus) => {
+      bus.on('sound:play', (e) => this.audio.play(e.kind, e.pitch, e.noteIndex));
+      bus.on('ui:open_modal', (m) => this.open(m));
+      bus.on('toast:show', (e) => notice(e.text, e.tone === 'success' || e.tone === 'epic' ? e.tone : 'info'));
+      bus.on('badge:unlocked', (e) => notice(e.title, 'badge'));
+    }));
+    landed = true;
     if (!save && innerWidth < 600) g.player.cameraMode = 'first_person';
-    g.bus.on('sound:play', (e) => this.audio.play(e.kind, e.pitch, e.noteIndex));
-    g.bus.on('ui:open_modal', (m) => this.open(m));
-    g.bus.on('toast:show', (e) => this.hud.notify(e.text, false, e.tone === 'success'));
-    g.bus.on('badge:unlocked', (e) => this.hud.notify(e.title, true));
     this.playing = true;
     el('title').hidden = true;
     el('title').replaceChildren();
@@ -108,6 +118,10 @@ class Client {
         ? '왼쪽 스틱으로 이동 · 오른쪽을 밀어 시점 회전'
         : '화면 클릭으로 시점 조작 · Tab으로 마우스 해제'
     );
+    if (held.length)
+      setTimeout(() => {
+        if (this.game === g && this.playing) held.forEach((show) => show());
+      }, 2500);
     this.last = 0;
     this.hudTime = 0;
     void g.save();
@@ -115,7 +129,7 @@ class Client {
   open(m: Modal) {
     if (!this.playing) return;
     this.controls.reset();
-    el('messages').replaceChildren();
+    this.hud.clearNotices();
     this.modals.open(m);
     this.hud.root.hidden = true;
     if (document.pointerLockElement) document.exitPointerLock();
@@ -214,6 +228,9 @@ class Client {
         boss: g().boss && { ...g().boss },
         held: g().held,
         progress: g().progress,
+        preset: g().player.playPreset,
+        weather: g().effectiveWeather,
+        achievements: g().achievements.getSummary().unlocked,
         slotId: g().slotId,
         hotbar: structuredClone(g().inv.hotbar),
         bag: structuredClone(g().inv.bag),
@@ -223,7 +240,7 @@ class Client {
         fps: this.fps,
         touch: this.touch
       }),
-      start: (options: Partial<StartOptions> = {}) => this.start({ ...initial, ...options }),
+      start: (options: Partial<StartOptions> = {}) => this.start({ ...initial, ...presetDefaults[options.preset ?? 'survival'], ...options }),
       biomes: () =>
         explorer(this.content).flatMap((d) =>
           d.biomes.map(({ id, name, dimension }) => ({ id, name, dimension }))
@@ -234,6 +251,13 @@ class Client {
       equip: (preset: 'gold' | 'full') => g().preset(preset === 'gold'),
       mode: (mode: GameMode) => (g().player.gameMode = mode),
       difficulty: (d: Difficulty) => (g().player.difficulty = d),
+      achievements: () => g().achievements.getSummary(),
+      weather: () => g().effectiveWeather,
+      setWeather: (w: WeatherKind) => {
+        g().weather.setWeather(w);
+        return g().effectiveWeather;
+      },
+      builder: () => g().builder,
       camera: (m: CameraMode) => (g().player.cameraMode = m),
       openModal: (modal: Modal['modal'], key?: string) => this.open({ modal, key }),
       closeModal: () => this.close(),

@@ -35,7 +35,14 @@ export interface MobUpdateContext {
   time: number;
   heldItemId: ItemId | null;
   damagePlayer(amount: number, source: string): void;
-  shoot(kind: 'arrow' | 'breath', origin: Vec3, target: Vec3, damage: number, source: string): void;
+  isHostile(type: MobTypeId): boolean;
+  shoot(
+    kind: 'arrow' | 'breath' | 'snowball' | 'fireball',
+    origin: Vec3,
+    target: Vec3,
+    damage: number,
+    source: string
+  ): void;
   findGold(pos: Vec3): DroppedItem | undefined;
   takeGold(drop: DroppedItem): boolean;
 }
@@ -67,6 +74,7 @@ export interface MobEntity extends Vec3 {
   update(ctx: MobUpdateContext): void;
   onHit(ctx: MobHitContext): void;
   onInteract?(ctx: MobInteractionContext): boolean;
+  knockback?(direction: Vec3): void;
   hitSpheres?(): HitSphere[];
   dispose(): void;
 }

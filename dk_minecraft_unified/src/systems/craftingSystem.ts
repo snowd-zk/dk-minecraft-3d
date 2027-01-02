@@ -1,9 +1,9 @@
 import type { CraftingRecipe, EventBus, ItemId, InventoryStack } from '../core/contracts';
 import { ItemRegistry } from '../core/registries';
-import type { InventorySystem } from './inventorySystem';
+import { biomeMaterials, type InventorySystem } from './inventorySystem';
 
 const names = new ItemRegistry();
-const planks = ['oak_planks', 'birch_planks', 'crimson_planks'];
+const planks = ['oak_planks', 'birch_planks', 'crimson_planks', 'cherry_planks', 'spruce_planks'];
 const groups: Record<string, string[]> = { oak_planks: planks, wool_white: ['wool_white', 'wool_red'] };
 const shapeless = new Set(['netherite_ingot', 'firework_rocket', 'flint_and_steel']);
 export const RECIPES: CraftingRecipe[] = [];
@@ -31,7 +31,7 @@ function add(
   );
   RECIPES.push({
     id: itemId,
-    name: names.get(itemId)!.name,
+    name: names.get(itemId)?.name ?? biomeMaterials[itemId] ?? itemId,
     category,
     requiresTable: size === 3,
     grid,
@@ -45,7 +45,9 @@ const wood = planks[0],
   stick = 'stick',
   rock = 'cobblestone',
   brick = 'red_brick';
-['oak_log', 'birch_log', 'crimson_stem'].forEach((id, i) => add('basic', planks[i], 4, '1', id));
+['oak_log', 'birch_log', 'crimson_stem', 'cherry_log', 'spruce_log'].forEach((id, i) =>
+  add('basic', planks[i], 4, '1', id)
+);
 add('basic', stick, 4, '1/1', wood);
 add('basic', 'crafting_table', 1, '11/11', wood);
 add('basic', 'furnace', 1, '111/1.1/111', rock);
@@ -89,6 +91,18 @@ add('redstone', 'pressure_plate', 1, '11', 'stone');
 add('redstone', 'redstone_lamp', 1, '.1./121/.1.', 'redstone', 'glowstone');
 add('redstone', 'note_block', 1, '111/121/111', wood, 'redstone');
 add('combat', 'end_crystal_item', 1, '111/121/131', 'glass', 'ender_pearl', 'magma_cream');
+add('combat', 'trident', 1, '111/.2./.3.', 'prismarine_shard', 'heart_of_the_sea', stick);
+add('combat', 'turtle_helmet', 1, '111/2.2', 'prismarine_shard', 'kelp');
+add('tools', 'oak_boat', 1, '1.1/111', wood);
+add('tools', 'builder_wand', 1, '..1/.2./3..', 'diamond', gold, stick);
+add('food', 'water_breathing_potion', 1, '12/33', 'kelp', 'tropical_fish_item', 'glass');
+add('food', 'fire_resistance_potion', 1, '12/33', 'magma_cream', gold, 'glass');
+add('food', 'night_vision_potion', 1, '12/33', 'carrot', 'ink_sac', 'glass');
+add('food', 'swiftness_potion', 1, '12/33', 'feather', 'honeycomb', 'glass');
+add('building', 'sponge', 1, '121/212/121', 'kelp', 'wool_white');
+add('building', 'sea_lantern', 1, '121/232/121', 'prismarine_shard', 'glass', 'glowstone');
+add('building', 'prismarine_bricks', 4, '11/11', 'prismarine_shard');
+add('building', 'sandstone', 1, '11/11', 'sand');
 const materials = { wood, stone: rock, iron, golden: gold, diamond: 'diamond', netherite: 'netherite_ingot' };
 for (const [tier, id] of Object.entries(materials)) {
   add('combat', tier + '_sword', 1, '1/1/2', id, stick);

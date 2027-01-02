@@ -115,7 +115,7 @@ function setup(dim: DimensionId = 'overworld', pickup?: (id: string, n: number) 
 describe('MobRegistry and ChunkManager', () => {
   it('builds all models headlessly and accepts additional factories', () => {
     const r = registerDefaultMobs(new MobRegistry());
-    expect(r.listAll()).toHaveLength(14);
+    expect(r.listAll()).toHaveLength(21);
     for (const def of r.listAll()) {
       const m = r.create(def.type, pos(), 'overworld');
       expect(m.type).toBe(def.type);
@@ -1246,4 +1246,277 @@ it('sends villagers through their oak doorway and back to safety at night', () =
   const resident = spawn('villager', pos(6.5, 6.5), { homeX: 4.5, homeZ: 0.5 });
   for (let i = 0; i < 60; i++) tick(0.05);
   expect(Math.hypot(resident.x - 4.5, resident.z - 0.5)).toBeLessThan(0.25);
+});
+
+describe('biome wildlife and combat', () => {
+  it('swims in water, squirts ink on impact and flops on dry ground', () => {
+    const { world, spawn, tick, mgr, drops } = setup();
+    const ink = vi.spyOn(mgr.particles, 'spawnInkCloud');
+    for (let x = -5; x <= 5; x++)
+      for (let z = -5; z <= 5; z++) for (let y = 10; y <= 11; y++) world.setBlock(x, y, z, B.WATER);
+    const fish = spawn('tropical_fish'),
+      squid = spawn('squid', pos(1)),
+      dry = spawn('tropical_fish', pos(8));
+    tick(0.1);
+    expect(fish.aiState).toBe('swim');
+    expect(Math.hypot(fish.x, fish.z + 2)).toBeGreaterThan(0);
+    expect(dry.aiState).toBe('flop');
+    expect(dry.vy).toBeGreaterThan(0);
+    mgr.damageMob(squid, 1);
+    tick(0.05);
+    expect(ink).toHaveBeenCalledWith(squid);
+    expect(squid.aiState).toBe('flee');
+    expect(squid.vx).toBeGreaterThan(4);
+    mgr.damageMob(fish, 10);
+    mgr.damageMob(squid, 10);
+    expect(drops('ink_sac')).toBe(1);
+    expect(drops('tropical_fish_item')).toBe(1);
+  });
+  it('requires an uninterrupted 1.8 second beam with line of sight within 13 m', () => {
+    const { world, spawn, tick, mgr, player, drops, bus } = setup();
+    const sound = vi.fn();
+    bus.on('sound:play', sound);
+    for (let z = -16; z <= 0; z++) for (let y = 10; y <= 11; y++) world.setBlock(0, y, z, B.WATER);
+    const m = spawn('guardian', pos(0, -8));
+    const beam = m.mesh!.getObjectByName('guardian_beam')!;
+    player.z = 6;
+    tick(0.1);
+    expect(beam.visible).toBe(false);
+    player.z = 0;
+    tick(1);
+    expect(beam.visible).toBe(true);
+    expect(beam.scale.z).toBeGreaterThan(7);
+    expect(sound).toHaveBeenCalledWith({ kind: 'guardian_beam' });
+    world.setBlock(0, 10, -4, B.STONE);
+    tick(0.05);
+    expect(beam.visible).toBe(false);
+    world.setBlock(0, 10, -4, B.WATER);
+    tick(1.79);
+    expect(player.hp).toBe(20);
+    tick(0.01);
+    expect(player.hp).toBeLessThan(20);
+    mgr.damageMob(m, 100);
+    expect([1, 2]).toContain(drops('prismarine_shard'));
+  });
+  it('guards cubs, pollinates nearby flowers and retaliates when struck', () => {
+    const { world, spawn, tick, mgr, drops } = setup();
+    world.setBlock(-3, 10, 0, B.POPPY);
+    const bear = spawn('polar_bear', pos(4)),
+      bee = spawn('bee', pos(-3));
+    tick();
+    expect(bear.aiState).toBe('wander');
+    expect(bee.aiState).toBe('pollinate');
+    spawn('polar_bear', pos(2), { isBaby: true });
+    mgr.damageMob(bee, 1);
+    tick();
+    expect(bear.aiState).toBe('charge');
+    expect(bear.vx).toBeLessThan(0);
+    expect(bee.aiState).toBe('sting');
+    mgr.damageMob(bee, 10);
+    mgr.damageMob(bear, 40);
+    expect(drops('honeycomb')).toBe(1);
+    expect(drops('leather')).toBe(1);
+    expect(drops('tropical_fish_item')).toBe(1);
+  });
+  it('only fires defensive snowballs at visible hostiles and never credits their kills to the player', () => {
+    const { world, spawn, tick, mgr, player, bus, drops } = setup();
+    const golem = spawn('snow_golem', pos(0, 2)),
+      pig = spawn('pig', pos(0, -2));
+    const enemy = spawn('zombie', pos(0, -6));
+    enemy.hp = 1;
+    const shot = vi.spyOn(mgr.combat, 'shoot'),
+      killed = vi.fn();
+    bus.on('mob:killed', killed);
+    world.setBlock(0, 11, -4, B.STONE);
+    tick(0);
+    expect(shot).not.toHaveBeenCalled();
+    world.setBlock(0, 11, -4, B.AIR);
+    tick(0);
+    expect(shot.mock.calls[0][0]).toBe('snowball');
+    mgr.combat.update(0.5);
+    expect(killed).toHaveBeenCalledWith(expect.objectContaining({ mobType: 'zombie', byPlayer: false }));
+    expect(pig.hp).toBe(pig.maxHp);
+    expect(player.hp).toBe(20);
+    mgr.damageMob(golem, 50);
+    expect([2, 3, 4]).toContain(drops('snowball'));
+  });
+  it.each(['magma_cube', 'enderman', 'ghast', 'zombie'])(
+    'knocks back %s and applies its snowball damage',
+    (type) => {
+      const { mgr, spawn } = setup();
+      const mob = spawn(type, pos(0, -4));
+      expect(mgr.combat.throwSnowball(pos(0, 0, 11), forward)).toBe(true);
+      mgr.combat.update(0.3);
+      expect(mob.maxHp - mob.hp).toBe(type === 'zombie' ? 1 : 4);
+      expect(mob.vz).toBeLessThan(0);
+    }
+  );
+  it('pierces two mobs once, calls lightning in storms and returns from a wall', () => {
+    const { scene, world, mgr, spawn } = setup();
+    const bolt = vi.spyOn(mgr.particles, 'spawnLightningBolt');
+    const first = spawn('zombie', pos(0, -3)),
+      second = spawn('zombie', pos(0, -5));
+    const origin = pos(0, 0, 11);
+    world.setBlock(0, 10, -7, B.STONE);
+    mgr.combat.throwTrident(origin, forward, 'storm');
+    mgr.combat.update(0.2);
+    expect(first.hp).toBe(first.maxHp - 15);
+    expect(second.hp).toBe(second.maxHp - 15);
+    expect(bolt).toHaveBeenCalledTimes(2);
+    const model = scene.getObjectByName('trident')!;
+    expect(model.children.length).toBeGreaterThanOrEqual(4);
+    const z = model.position.z;
+    mgr.combat.update(0.1);
+    expect(model.position.z).toBeGreaterThan(z);
+    mgr.combat.update(0.4);
+    expect(scene.getObjectByName('trident')).toBeUndefined();
+    mgr.combat.throwTrident(origin, forward);
+    mgr.combat.update(0.6);
+    expect(first.alive).toBe(false);
+    expect(bolt).toHaveBeenCalledTimes(2);
+  });
+  it('gates riptide on water or rainfall and respects blocking terrain', () => {
+    const { mgr, player, spawn, world, bus } = setup();
+    const dash = vi.fn(),
+      sound = vi.fn();
+    bus.on('trident:riptide', dash);
+    bus.on('sound:play', sound);
+    const near = spawn('zombie'),
+      far = spawn('zombie', pos(0, -4));
+    world.setBlock(0, 10, -3, B.STONE);
+    expect(mgr.combat.riptideDash(player, forward, 'clear')).toBe(false);
+    expect(mgr.combat.riptideDash(player, forward, 'rain')).toBe(true);
+    expect(near.hp).toBe(near.maxHp - 9);
+    expect(far.hp).toBe(far.maxHp);
+    expect(player.vz).toBeLessThan(-20);
+    expect(player.vy).toBeGreaterThan(0);
+    player.inWater = true;
+    expect(mgr.combat.riptideDash(player, forward)).toBe(true);
+    expect(dash).toHaveBeenCalledTimes(2);
+    expect(sound).toHaveBeenCalledWith({ kind: 'trident_riptide' });
+  });
+  it('reflects an approaching fireball once and kills its launcher on a direct hit', () => {
+    const { bus, mgr, spawn, tick, scene, drops, player } = setup('nether');
+    const reflected = vi.fn(),
+      sounds = vi.fn();
+    bus.on('ghast:deflected', reflected);
+    bus.on('sound:play', sounds);
+    const ghast = spawn('ghast', pos(0, -10));
+    tick(0.01);
+    expect(sounds).toHaveBeenCalledWith({ kind: 'ghast_cry' });
+    expect(scene.getObjectByName('fireball')).toBeDefined();
+    const eye = pos(0, 0, 11.5);
+    expect(mgr.combat.deflectFireball(eye, forward)).toBe(false);
+    mgr.combat.update(0.62);
+    expect(mgr.combat.deflectFireball(eye, pos(0, 1, 0))).toBe(false);
+    expect(mgr.combat.performMeleeAttack(eye, forward, 'iron_sword')).toBe(1);
+    expect(mgr.combat.deflectFireball(eye, forward)).toBe(false);
+    mgr.combat.update(0.5);
+    expect(ghast.alive).toBe(false);
+    expect(drops('ghast_tear')).toBe(1);
+    expect(drops('gunpowder')).toBe(1);
+    expect(reflected).toHaveBeenCalledOnce();
+    expect(sounds).toHaveBeenCalledWith({ kind: 'explosion' });
+    expect(player.hp).toBe(20);
+  });
+  it('explodes on player impact and respects fire resistance', () => {
+    const { mgr, player } = setup('nether');
+    const attack = () => {
+      mgr.combat.shoot('fireball', pos(0, -5, 11), pos(0, 0, 11), 8, 'ghast');
+      mgr.combat.update(0.6);
+    };
+    player.fireResistanceTimer = 2;
+    attack();
+    expect(player.hp).toBe(20);
+    player.fireResistanceTimer = 0;
+    attack();
+    expect(player.hp).toBeLessThan(20);
+  });
+  it('handles each structure marker only once, including a delayed hostile spawn', () => {
+    const { mgr, world, tick, player, mobs } = setup();
+    for (const [i, type] of [
+      'ocean_monument',
+      'shipwreck',
+      'igloo',
+      'pyramid',
+      'cherry_shrine',
+      'soul_fossil'
+    ].entries())
+      world.addMarker({ ...pos(3 + i * 5), type });
+    player.difficulty = 'peaceful';
+    tick(0);
+    expect(mobs('guardian')).toHaveLength(0);
+    player.difficulty = 'hard';
+    tick(0);
+    const ids = mgr.listInDimension('overworld').map((m) => m.id);
+    for (const type of [
+      'guardian',
+      'squid',
+      'tropical_fish',
+      'snow_golem',
+      'polar_bear',
+      'skeleton',
+      'bee',
+      'ghast'
+    ])
+      expect(mobs(type).length).toBeGreaterThan(0);
+    tick(0);
+    expect(mgr.listInDimension('overworld').map((m) => m.id)).toEqual(ids);
+  });
+  it.each([
+    ['easy', 0.65],
+    ['normal', 1],
+    ['hard', 1.45]
+  ] as const)('scales incoming damage and kill XP on %s', (difficulty, multiplier) => {
+    const { mgr, player, bus, spawn } = setup();
+    player.difficulty = difficulty;
+    player.equipment.helmet = null;
+    mgr.context().damagePlayer(10, 'zombie');
+    expect(player.hp).toBeCloseTo(20 - 10 * multiplier);
+    bus.on('mob:killed', () => (player.xp += 3));
+    mgr.damageMob(spawn('zombie'), 100);
+    expect(player.xp).toBe(difficulty === 'hard' ? 4.5 : 3);
+  });
+  it('rechecks dark spawn sites after 5.5 seconds on hard', () => {
+    const { mgr, world, player, blocks, tick, mobs } = setup();
+    const biomes = new BiomeRegistry();
+    biomes.autoDiscover(blocks, mgr.items);
+    vi.spyOn(world, 'getBiomeAt').mockReturnValue({
+      ...biomes.get('plains_sky')!,
+      spawns: [{ mobType: 'zombie', weight: 1, minPack: 1, maxPack: 1, maxPerArea: 1, minDifficulty: 'hard' }]
+    });
+    player.difficulty = 'hard';
+    mgr.createSpawnAdapter(
+      () => 'night',
+      () => player.difficulty
+    );
+    const light = vi.spyOn(world, 'getLight').mockReturnValue({ sky: 15, block: 10, combined: 15 });
+    tick(0);
+    light.mockReturnValue({ sky: 15, block: 0, combined: 15 });
+    tick(5.49);
+    expect(mobs('zombie')).toHaveLength(0);
+    tick(0.01);
+    expect(mobs('zombie')).toHaveLength(1);
+  });
+});
+
+it('uses the coral landmark packs without spawning a second school for each structure', () => {
+  const { mgr, blocks, player } = setup();
+  const biomes = new BiomeRegistry();
+  biomes.autoDiscover(blocks, mgr.items);
+  const w = new ChunkManager({ blocks, biomes, seed: 42 });
+  const landing = w.findBiomeCoordinates('warm_coral_ocean')!;
+  Object.assign(player, landing);
+  w.ensureChunksAround(player.x, player.z, 1);
+  const packs = w.getMarkers('mob_pack');
+  expect(packs).toHaveLength(3);
+  for (let i = 0; i < 2; i++) {
+    mgr.update(0.05, w, blocks, player, false);
+    for (const pack of packs) {
+      const members = mgr.listInDimension('overworld').filter((m) => m.type === pack.data?.mobType);
+      expect(members).toHaveLength(Number(pack.data?.count));
+      expect(members.every((m) => m.aiState !== 'flop')).toBe(true);
+    }
+  }
+  w.dispose();
 });

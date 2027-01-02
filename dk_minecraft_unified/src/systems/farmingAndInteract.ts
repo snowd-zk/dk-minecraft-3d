@@ -14,6 +14,7 @@ import {
 } from '../core/contracts';
 import { createEventBus } from '../core/eventBus';
 import { BlockRegistry, ItemRegistry } from '../core/registries';
+import type { ParticleSystem } from '../engine/particleSystem';
 import type { ChunkManager } from '../world/chunkManager';
 import type { InventorySystem } from './inventorySystem';
 import { RedstoneSystem } from './redstoneSystem';
@@ -64,6 +65,7 @@ export interface InteractionOptions {
   time?: PortalAndTimeSystem;
   smelting?: SmeltingSystem;
   random?: () => number;
+  particles?: Pick<ParticleSystem, 'spawnWaterSplash'>;
 }
 export class FarmingAndInteractSystem {
   readonly blocks: BlockRegistry;
@@ -72,6 +74,7 @@ export class FarmingAndInteractSystem {
   readonly time: PortalAndTimeSystem;
   readonly smelting: SmeltingSystem;
   private random: () => number;
+  private particles?: InteractionOptions['particles'];
   readonly chests = new Map<string, ChestState>();
   private growing = new Map<string, Pos>();
   private indexed = new WeakSet<object>();
@@ -89,6 +92,7 @@ export class FarmingAndInteractSystem {
     this.time = options.time ?? new PortalAndTimeSystem(bus);
     this.smelting = options.smelting ?? new SmeltingSystem(bus, this.items);
     this.random = options.random ?? Math.random;
+    this.particles = options.particles;
   }
   getOrCreateChest(key: string) {
     if (!this.chests.has(key)) this.chests.set(key, { key, slots: Array(27).fill(null) });
@@ -278,6 +282,25 @@ export class FarmingAndInteractSystem {
       }
     }
   }
+  absorbWater(w: WorldAccess, x: number, y: number, z: number) {
+    let count = 0;
+    for (let dx = -3; dx <= 3; dx++)
+      for (let dz = -3; dz <= 3; dz++) {
+        const radiusSquared = 9 - dx * dx - dz * dz;
+        if (radiusSquared < 0) continue;
+        if (!available(w, x + dx, z + dz)) w.ensureChunksAround(x + dx, z + dz, 0);
+        for (let dy = -3; dy <= 3; dy++) {
+          if (dy * dy > radiusSquared || w.getBlock(x + dx, y + dy, z + dz) !== B.WATER) continue;
+          w.setBlock(x + dx, y + dy, z + dz, B.AIR);
+          count++;
+        }
+      }
+    if (count) {
+      this.particles?.spawnWaterSplash({ x: x + 0.5, y: y + 0.75, z: z + 0.5 });
+      this.bus.emit('sound:play', { kind: 'splash' });
+    }
+    return count;
+  }
   // Coordinates refer to the empty destination cell. Yaw zero looks towards -Z.
   placeBlock(
     w: WorldAccess,
@@ -306,7 +329,8 @@ export class FarmingAndInteractSystem {
       const [a, b, c] = cell;
       if (!inBounds(cell)) return false;
       if (!available(w, a, c)) w.ensureChunksAround(a, c, 0);
-      if (w.getBlock(a, b, c) !== B.AIR) return false;
+      const prev = w.getBlock(a, b, c);
+      if (prev !== B.AIR && !(itemId === 'sponge' && prev === B.WATER)) return false;
     }
     if (cells.some(([a, , c]) => !available(w, a, c))) return false;
     const bucket = itemId === 'water_bucket' || itemId === 'lava_bucket';
@@ -316,6 +340,7 @@ export class FarmingAndInteractSystem {
     )
       return false;
     for (const [a, b, c, block] of cells) w.setBlock(a, b, c, block, meta);
+    if (itemId === 'sponge') this.absorbWater(w, x, y, z);
     if (grows(id)) this.trackPlant(w, x, y, z);
     if (this.redstone.isCircuit(id)) this.redstone.recomputeAround(w, this.blocks, x, y, z);
     this.bus.emit('block:placed', { x, y, z, dimension: w.dimension, blockId: id, meta });
@@ -336,6 +361,11 @@ export class FarmingAndInteractSystem {
       m = w.getMeta(x, y, z),
       held = inv.getSelectedStack()?.itemId;
     this.bus.emit('block:interact', { x, y, z, dimension: w.dimension, blockId: id });
+    if (held?.endsWith('_potion')) return inv.drinkPotion(p, this.bus);
+    if (this.blocks.get(id).key === 'sponge') {
+      this.absorbWater(w, x, y, z);
+      return true;
+    }
     if (held === 'bucket' && (id === B.WATER || id === B.LAVA)) {
       const filled = id === B.WATER ? 'water_bucket' : 'lava_bucket';
       if (
